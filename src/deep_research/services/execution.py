@@ -1,0 +1,374 @@
+"""为节点提供共享依赖、调用预算和统一的重试策略。"""
+
+import json
+import time
+from contextlib import contextmanager, nullcontext
+from threading import local
+from dataclasses import dataclass, field
+from decimal import Decimal
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ValidationError
+
+from ..adapters.providers import ProviderError
+from ..domain.task import TaskUsage
+from ..persistence.memory import MemoryRepository
+from ..persistence.records import ModelCall, RunRecord
+from ..persistence.runs import LeaseLost, RunNotFound, RunRepository, now, replace
+from ..settings import Settings
+from .control import attempt_elapsed, elapsed
+from .retrieval import SharedRetrieval
+
+
+class StopResearch(Exception):
+    """Stop submitting new work when the user cancels or a quota is spent."""
+
+
+class AttemptSuperseded(StopResearch):
+    """A task attempt has timed out or been replaced; its state writes are fenced."""
+
+
+@dataclass
+class Execution:
+    settings: Settings
+    runs: RunRepository
+    memory: MemoryRepository
+    provider: object
+    research_graph: object
+    owner_id: UUID
+    run_id: UUID
+    lease: str
+    _model_failure: ProviderError | None = field(default=None, init=False, repr=False)
+    retrieval: SharedRetrieval = field(default_factory=SharedRetrieval, init=False, repr=False)
+    _attempt_scope: object = field(default_factory=local, init=False, repr=False)
+    _failed_verifications: set[str] = field(default_factory=set, init=False, repr=False)
+    defer_rate_limits: bool = False
+
+    def check_model_wait(self, attempt_id=None):
+        if self._model_failure is not None:raise self._model_failure
+        record=self.read()
+        if record.cancel_requested:raise StopResearch('调研已取消')
+        if record.run.budget.max_elapsed_seconds is not None and elapsed(record)>=record.run.budget.max_elapsed_seconds:
+            raise StopResearch('调研时间预算已用完')
+        if attempt_id is not None:
+            attempt=record.attempts[attempt_id]
+            if attempt.status.value!='running':raise AttemptSuperseded('子任务尝试已结束')
+            if record.task_dispositions.get(attempt.task_id) in {'stopped','removed','expanded'}:raise StopResearch('子任务已停止')
+            if attempt.started_at and attempt_elapsed(attempt)>=record.tasks[attempt.task_id].budget.max_elapsed_seconds:raise StopResearch('子任务时间预算已用完')
+
+    def pause_model(self, error: ProviderError):
+        self._model_failure=error
+        def pause(record):
+            record.issue=str(error)
+            record.provider_pause={'service':'model','status_code':error.status_code,'provider_code':error.provider_code,
+                'message':'模型服务持续限流，已停止本轮新增模型请求；保留来源和候选发现，稍后续跑',
+                'retry_after':error.retry_after,'at':now().isoformat()}
+        self.change(pause,'provider_paused',message='模型服务持续限流，已暂停新增请求并保留进度')
+
+    def read(self) -> RunRecord:
+        try:
+            return self.runs.get(self.run_id, self.owner_id)
+        except RunNotFound as error:
+            raise LeaseLost from error
+
+    @contextmanager
+    def bind_attempt(self, attempt_id: UUID):
+        previous = getattr(self._attempt_scope, 'attempt_id', None)
+        self._attempt_scope.attempt_id = attempt_id
+        try: yield
+        finally: self._attempt_scope.attempt_id = previous
+
+    def change(self, apply, kind: str | None = None, *, allow_terminal_attempt: bool = False, **payload) -> RunRecord:
+        event = (kind, payload) if kind else None
+        bound = getattr(self._attempt_scope, 'attempt_id', None)
+        def guarded(record):
+            if bound is not None and not allow_terminal_attempt:
+                attempt = record.attempts.get(bound)
+                if attempt is None or attempt.status.value != 'running':
+                    raise AttemptSuperseded('旧的子任务尝试已结束或被接管，拒绝继续写入')
+            apply(record)
+        return self.runs.change(self.run_id, self.owner_id, guarded, lease=self.lease, event=event)
+
+    def notice(self, kind: str, message: str, **payload) -> None:
+        self.change(lambda record: None, kind, message=message, **payload)
+
+    def admit(self, attempt_id: UUID | None, tokens: int = 0, searches: int = 0,
+              call: ModelCall | None = None) -> None:
+        def reserve(record: RunRecord):
+            budget = record.run.budget
+            if record.cancel_requested:
+                raise StopResearch("调研已取消")
+            if self._model_failure is not None and (tokens or searches):
+                raise StopResearch(str(self._model_failure))
+            if budget.max_elapsed_seconds is not None and elapsed(record) >= budget.max_elapsed_seconds:
+                raise StopResearch("调研时间预算已用完")
+            if budget.max_model_tokens is not None and record.charged_tokens + tokens > budget.max_model_tokens:
+                raise StopResearch("调研 Token 预算已用完")
+            if record.charged_searches + searches > budget.max_search_calls:
+                raise StopResearch("调研检索预算已用完")
+            cost = self._cost(tokens, 0, upper=True)
+            ceiling = budget.max_model_cost_usd
+            if ceiling is not None:
+                if cost is None and tokens:
+                    raise StopResearch("设置费用上限时需要配置模型单价")
+                current = record.charged_model_usd
+                if current + (cost or 0) > ceiling:
+                    raise StopResearch("调研费用预算已用完")
+            # 总预算与单个尝试的额度在同一事务中扣减。
+            if attempt_id is not None:
+                self._reserve_attempt(record, attempt_id, tokens, searches)
+            record.charged_tokens += tokens
+            record.active_reserved_tokens += tokens
+            record.charged_searches += searches
+            record.charged_model_usd += cost or 0
+            record.cost_configured = self._cost(0, 0) is not None
+            if call is not None:
+                if len(record.model_calls)>=budget.max_model_calls:
+                    raise StopResearch('调研模型请求次数预算已用完，请调整请求额度后再续跑')
+                record.scheduler.model_wait_seconds+=call.wait_seconds
+                record.model_calls.append(call)
+        self.change(reserve)
+
+    def _reserve_attempt(self, record: RunRecord, attempt_id: UUID, tokens: int, searches: int):
+        attempt = record.attempts[attempt_id]
+        if attempt.status.value != 'running':
+            raise AttemptSuperseded('该子任务尝试已结束，不能继续提交请求')
+        if record.task_dispositions.get(attempt.task_id) in {'stopped', 'removed', 'expanded'}:
+            raise StopResearch('子任务已停止或由新任务接替')
+        budget = record.tasks[attempt.task_id].budget
+        if attempt.started_at and attempt_elapsed(attempt) >= budget.max_elapsed_seconds:
+            raise StopResearch("子任务时间预算已用完")
+        reserved = record.attempt_token_reservations.get(attempt_id, 0) + tokens
+        if ((budget.max_model_tokens is not None and reserved > budget.max_model_tokens)
+                or attempt.usage.search_calls + searches > budget.max_search_calls):
+            raise StopResearch("子任务工具预算已用完")
+        record.attempt_token_reservations[attempt_id] = reserved
+        record.attempts[attempt_id] = replace(
+            attempt, usage=replace(attempt.usage, search_calls=attempt.usage.search_calls + searches)
+        )
+
+    def _cost(self, inputs: int, outputs: int, *, upper: bool = False) -> Decimal | None:
+        input_price = self.settings.input_price_per_million
+        output_price = self.settings.output_price_per_million
+        if input_price is None or output_price is None:
+            return None
+        if upper:
+            return inputs * Decimal(str(max(input_price, output_price))) / 1_000_000
+        return (inputs * Decimal(str(input_price)) + outputs * Decimal(str(output_price))) / 1_000_000
+
+    def settle(self, attempt_id: UUID | None, reserved: int, usage: tuple[int, int] | None,
+               *, call_id: UUID | None = None, status: str = 'succeeded', error: str | None = None,
+               http_seconds: float = 0, validation_seconds: float = 0) -> None:
+        def book(record: RunRecord):
+            if call_id is not None:
+                call = next(c for c in record.model_calls if c.id == call_id)
+                if call.status != 'in_flight':
+                    return  # A receipt must never be applied twice.
+                call.status = 'unknown' if usage is None else status
+                call.input_tokens = usage[0] if usage else None
+                call.output_tokens = usage[1] if usage else None
+                call.duration_seconds = max(0, (now() - call.started_at).total_seconds())
+                call.error = error
+                call.http_seconds=http_seconds;call.validation_seconds=validation_seconds
+            record.active_reserved_tokens = max(0, record.active_reserved_tokens - reserved)
+            if usage is None:
+                # Budget stays conservative; display confirmed and unknown separately.
+                record.unknown_tokens += reserved
+                record.token_usage_complete = False
+                return
+            inputs, outputs = usage
+            record.confirmed_input_tokens += inputs
+            record.confirmed_output_tokens += outputs
+            difference = inputs + outputs - reserved
+            actual_cost = self._cost(inputs, outputs)
+            estimated = self._cost(reserved, 0, upper=True)
+            record.charged_tokens += difference
+            record.charged_model_usd += (actual_cost or 0) - (estimated or 0)
+            if attempt_id is not None:
+                attempt = record.attempts[attempt_id]
+                record.attempt_token_reservations[attempt_id] += difference
+                counted = TaskUsage(
+                    search_calls=attempt.usage.search_calls,
+                    pages_read=attempt.usage.pages_read,
+                    input_tokens=(attempt.usage.input_tokens or 0) + inputs,
+                    output_tokens=(attempt.usage.output_tokens or 0) + outputs,
+                    model_cost_usd=(attempt.usage.model_cost_usd or 0) + actual_cost if actual_cost is not None else None,
+                )
+                record.attempts[attempt_id] = replace(attempt, usage=counted)
+        self.change(book, allow_terminal_attempt=True)
+
+    def ask(self, purpose: str, instruction: str, data: dict, response_type: type[BaseModel],
+            attempt_id: UUID | None = None):
+        route = getattr(type(self.provider), "for_purpose", None)
+        provider = route(self.provider, purpose) if route else self.provider
+        slot=getattr(type(provider),'model_slot',None)
+        waiting=time.monotonic()
+        try:
+            with slot(provider,lambda:self.check_model_wait(attempt_id)) if slot else nullcontext():
+                return self._ask(purpose,instruction,data,response_type,attempt_id,waiting,provider)
+        except ProviderError as error:
+            if self.defer_rate_limits and error.status_code==429 and self._model_failure is None:
+                self.pause_model(error)
+            raise
+
+    def _ask(self, purpose: str, instruction: str, data: dict, response_type: type[BaseModel],
+             attempt_id: UUID | None = None, waiting: float | None = None, provider=None):
+        provider = provider or self.provider
+        schema = response_type.model_json_schema()
+        data = {**data, '_current_time_utc': now().isoformat()}
+        correction = ''
+        provider_failures=schema_failures=rate_failures=0
+        logical_id=uuid4();retry_kind='initial';waiting=waiting or time.monotonic()
+        # One provider retry and one schema correction have independent, bounded allowances.
+        for index in range(3):
+            if self._model_failure is not None:
+                raise ProviderError(str(self._model_failure), usage=(0, 0), status_code=self._model_failure.status_code)
+            current=self.read()
+            if len(current.model_calls)>=current.run.budget.max_model_calls:
+                raise StopResearch('调研模型请求次数预算已用完')
+            prepare=getattr(type(provider),'prepare_model_call',None)
+            if prepare:prepare(provider)
+            self.check_model_wait(attempt_id)
+            current_instruction = instruction + correction
+            prompt = json.dumps([current_instruction, data, schema], ensure_ascii=False).encode()
+            max_output = self.settings.model_max_output_tokens
+            # Explicit finite budgets still bound requests; None bypasses token caps.
+            record = self.read()
+            prompt_reservation = len(prompt) + 128
+            if record.run.budget.max_model_tokens is not None:
+                max_output = min(max_output, record.run.budget.max_model_tokens
+                                 - record.charged_tokens - prompt_reservation)
+            if attempt_id is not None:
+                task_budget = record.tasks[record.attempts[attempt_id].task_id].budget
+                if task_budget.max_model_tokens is not None:
+                    max_output = min(max_output, task_budget.max_model_tokens
+                                     - record.attempt_token_reservations.get(attempt_id, 0) - prompt_reservation)
+            if max_output <= 0:
+                raise StopResearch("调研或子任务 Token 预算不足以提交模型请求")
+            reserved = prompt_reservation + max_output
+            configured_model = getattr(getattr(provider, 'settings', None), 'model', None)
+            model_name = configured_model if isinstance(configured_model, str) and configured_model else (self.settings.model or 'unknown')
+            call = ModelCall(id=uuid4(), purpose=purpose, model=model_name,
+                             attempt_id=attempt_id, try_number=index + 1, started_at=now(), reserved_tokens=reserved,
+                             logical_request_id=logical_id,retry_kind=retry_kind,wait_seconds=max(0,time.monotonic()-waiting))
+            self.admit(attempt_id, tokens=reserved, call=call)
+            sent=time.monotonic()
+            try:
+                reply = provider.ask(purpose, current_instruction, data, schema, max_output)
+            except StopResearch as error:
+                # Provider gates check cancellation before sending; release an unsent reservation.
+                self.settle(attempt_id,reserved,(0,0),call_id=call.id,status='failed',error=str(error))
+                raise
+            except ProviderError as error:
+                provider_failures+=1
+                if error.status_code==429:rate_failures+=1
+                self.settle(attempt_id, reserved, error.usage, call_id=call.id, status='failed', error=str(error),http_seconds=time.monotonic()-sent)
+                if error.status_code in {401, 402, 403}:
+                    self._model_failure = error
+                    self.change(lambda r: setattr(r, 'issue', str(error)), 'provider_error', message=str(error))
+                if error.status_code==429 and (self.defer_rate_limits or rate_failures>=2 or (error.retry_after or 0)>30):
+                    self.pause_model(error)
+                    raise
+                if not error.retryable or provider_failures>=2:
+                    raise
+                retry_kind='provider';waiting=time.monotonic()
+                if error.status_code!=429 or prepare is None:
+                    self._backoff(provider_failures-1, error.retry_after)
+                continue
+            http_seconds=time.monotonic()-sent
+            validating=time.monotonic()
+            try:
+                answer = response_type.model_validate(reply.payload)
+            except ValidationError as error:
+                schema_failures+=1
+                issues = [{'field': '.'.join(map(str, row['loc'])), 'type': row['type']}
+                          for row in error.errors(include_input=False)[:8]]
+                detail='模型输出与约定的数据结构不一致：'+json.dumps(issues,ensure_ascii=False)
+                self.settle(attempt_id, reserved, reply.usage, call_id=call.id,
+                            status='invalid', error=detail,http_seconds=http_seconds,validation_seconds=time.monotonic()-validating)
+                if schema_failures>=2:
+                    raise ProviderError("模型输出与约定的数据结构不一致") from error
+                correction = '\n上一次输出未通过结构校验，请纠正这些字段并重新返回完整 JSON：' + json.dumps(issues, ensure_ascii=False)
+                retry_kind='schema';waiting=time.monotonic()
+                continue
+            self.settle(attempt_id, reserved, reply.usage, call_id=call.id,http_seconds=http_seconds,validation_seconds=time.monotonic()-validating)
+            return answer
+
+    def recover_unfinished_calls(self) -> None:
+        if not any(c.status == 'in_flight' for c in self.read().model_calls):
+            return
+        def recover(record):
+            for call in record.model_calls:
+                if call.status == 'in_flight':
+                    call.status = 'unknown'
+                    call.error = '执行中断，未收到供应商用量回执'
+                    record.active_reserved_tokens = max(0, record.active_reserved_tokens - call.reserved_tokens)
+                    record.unknown_tokens += call.reserved_tokens
+                    record.token_usage_complete = False
+        self.change(recover)
+
+    def _backoff(self, index: int, retry_after: float | None = None) -> None:
+        if retry_after is not None and retry_after > 30:
+            raise StopResearch('服务要求较长时间后重试，已保留进度，请稍后续跑')
+        delay = min(30, max(0.5 * 2 ** index, retry_after or 0))
+        # Check before and after waiting; no new request can ignore cancellation.
+        if self.read().cancel_requested:
+            raise StopResearch('调研已取消')
+        time.sleep(delay)
+        if self.read().cancel_requested:
+            raise StopResearch('调研已取消')
+
+    def search(self, attempt_id: UUID, query: str):
+        record = self.read()
+        mode = record.source_mode
+        knowledge_hits = []
+        if mode in {'kb', 'library', 'hybrid'}:
+            from .knowledge import KnowledgeError, knowledge_for
+            try:
+                knowledge_hits = knowledge_for(self.settings).search(record.run.owner_id, query)
+            except KnowledgeError as error:
+                raise ProviderError(str(error)) from error
+        web_hits = self.retrieval.search(self, attempt_id, query) if mode in {'web', 'hybrid'} else []
+        merged, seen = [], set()
+        for hit in [*knowledge_hits, *web_hits]:
+            if hit.url in seen:
+                continue
+            seen.add(hit.url)
+            merged.append(hit)
+        return merged
+
+    def extract(self, attempt_id: UUID, hits):
+        knowledge = [hit for hit in hits if (urlsplit(hit.url).hostname or '') == 'kb.local']
+        web = [hit for hit in hits if (urlsplit(hit.url).hostname or '') != 'kb.local']
+        pages = self.retrieval.extract(self, attempt_id, web) if web else []
+        return [*knowledge, *pages]
+
+    def embedding(self, text: str) -> list[float] | None:
+        if self.settings.local_embeddings_enabled:
+            from .embeddings import local_embedding
+            # Local CPU inference has no provider Token charge.
+            return local_embedding(self.settings, text)
+        if not self.settings.embeddings_model:
+            return None
+        amount = len(text[:2400].encode()) + 64
+        # Embedding providers can omit usage. Keep an upper-bound reservation.
+        self.admit(None, tokens=amount)
+        try:
+            vector = self.provider.embed(text)
+        except ProviderError as error:
+            self.settle(None, amount, error.usage)
+            raise
+        else:
+            self.settle(None, amount, None)
+            return vector
+
+    def _search_call(self, attempt_id, call, argument):
+        for index in range(2):
+            self.admit(attempt_id, searches=1)
+            try:
+                return call(argument)
+            except ProviderError as error:
+                if not error.retryable or index == 1:
+                    raise
+                self._backoff(index, error.retry_after)

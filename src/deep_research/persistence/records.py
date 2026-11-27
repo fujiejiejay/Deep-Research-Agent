@@ -1,0 +1,158 @@
+"""定义数据库保存的调研台账、子任务工作记录和归档快照。"""
+
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from ..domain.evidence import Claim, Evidence, SourceSnapshot
+from ..domain.memory import EvidenceMemory
+from ..domain.plan import PlanVersion
+from ..domain.report import ResearchReport
+from ..domain.run import ResearchRun
+from ..domain.task import Finding, ResearchTask, TaskAttempt, TaskResult, AgentDecision, AgentProgress, AgentMessage
+
+
+class SearchHit(BaseModel):
+    url: str
+    title: str
+    text: str = ""
+    published_on: date | None = None
+
+    @classmethod
+    def from_snapshot(cls, source: SourceSnapshot, text: str):
+        return cls(url=str(source.url), title=source.title, text=text, published_on=source.published_on)
+
+
+class ResearchNotes(BaseModel):
+    queries: list[str] = Field(default_factory=list)
+    hits: list[SearchHit] = Field(default_factory=list)
+    snapshot_ids: list[UUID] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
+    passages_read: list[str] = Field(default_factory=list)
+    new_findings_per_round: list[int] = Field(default_factory=list)
+    decisions: list[AgentDecision] = Field(default_factory=list)
+    progress: list[AgentProgress] = Field(default_factory=list)
+    baseline_evidence: list[str] = Field(default_factory=list)
+    baseline_documents: list[str] = Field(default_factory=list)
+    baseline_covered: list[str] = Field(default_factory=list)
+    help_request: str | None = None
+    progress_initialized: bool = False
+
+
+class ModelCall(BaseModel):
+    id: UUID
+    purpose: str
+    model: str
+    attempt_id: UUID | None = None
+    try_number: int = 1
+    started_at: datetime
+    status: Literal['in_flight', 'succeeded', 'failed', 'invalid', 'unknown'] = 'in_flight'
+    reserved_tokens: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    duration_seconds: float = 0
+    error: str | None = None
+    logical_request_id: UUID | None = None
+    retry_kind: Literal['initial', 'provider', 'schema'] = 'initial'
+    wait_seconds: float = 0
+    http_seconds: float = 0
+    validation_seconds: float = 0
+
+
+class SchedulerState(BaseModel):
+    lane: Literal['interactive', 'research'] = 'research'
+    enqueued_at: float | None = None
+    available_at: float = 0
+    queue_wait_seconds: float = 0
+    model_wait_seconds: float = 0
+    deferred_retries: int = 0
+    retry_deadline: float | None = None
+    last_retry_reason: str | None = None
+    claims: int = 0
+
+
+class RunRecord(BaseModel):
+    """The database owns durable business state. Checkpoints hold graph cursors."""
+
+    run: ResearchRun
+    scheduler: SchedulerState = Field(default_factory=SchedulerState)
+    mode: str = "live"
+    conversation_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    request_kind: Literal["research", "message", "follow_up"] = "research"
+    follow_up_route: Literal["answer", "research"] | None = None
+    force_research: bool = False
+    conversation_context: str = ""
+    assistant_answer: str | None = None
+    answer_citation_ids: list[str] = Field(default_factory=list)
+    # web = live search; kb = user knowledge base; hybrid = both. 'library' is a legacy alias.
+    source_mode: Literal['web', 'kb', 'hybrid', 'library'] = 'web'
+    cycle: int = 1
+    started_epoch: float | None = None
+    elapsed_seconds: float = 0
+    depth: Literal['quick', 'standard', 'deep', 'custom'] = 'custom'
+    require_plan_review: bool = False
+    approved_plan_version: int = 0
+    task_dispositions: dict[UUID, Literal['active', 'expanded', 'stopped', 'removed']] = Field(default_factory=dict)
+    task_reasons: dict[UUID, str] = Field(default_factory=dict)
+    cancel_requested: bool = False
+    clarification_question: str | None = None
+    clarification_answer: str | None = None
+    error: str | None = None
+    plans: list[PlanVersion] = Field(default_factory=list)
+    tasks: dict[UUID, ResearchTask] = Field(default_factory=dict)
+    attempts: dict[UUID, TaskAttempt] = Field(default_factory=dict)
+    results: dict[UUID, TaskResult] = Field(default_factory=dict)
+    # 工作记录按尝试 ID 保存，避免一次重跑覆盖另一次。
+    notebooks: dict[UUID, ResearchNotes] = Field(default_factory=dict)
+    snapshots: dict[UUID, SourceSnapshot] = Field(default_factory=dict)
+    texts: dict[UUID, str] = Field(default_factory=dict)
+    search_cache: dict[str, list[UUID]] = Field(default_factory=dict)
+    empty_search_queries: list[str] = Field(default_factory=list)
+    retrieval_reuses: int = 0
+    finding_reuses: int = 0
+    evidence: dict[UUID, Evidence] = Field(default_factory=dict)
+    claims: dict[UUID, Claim] = Field(default_factory=dict)
+    reviewed_tasks: dict[UUID, str] = Field(default_factory=dict)
+    reviewed_findings: dict[UUID, str] = Field(default_factory=dict)
+    analysis_cycle: int | None = None
+    generated_analysis_ids: list[UUID] = Field(default_factory=list)
+    report: ResearchReport | None = None
+    markdown: str | None = None
+    recall: list[str] = Field(default_factory=list)
+    follow_up_queries: dict[UUID, str] = Field(default_factory=dict)
+    follow_up_strategies: dict[UUID, str] = Field(default_factory=dict)
+    replan_notes: list[dict] = Field(default_factory=list)
+    no_progress_counts: dict[UUID, int] = Field(default_factory=dict)
+    agent_messages: list[AgentMessage] = Field(default_factory=list)
+    task_retry_counts: dict[UUID, int] = Field(default_factory=dict)
+    retry_not_before: dict[UUID, float] = Field(default_factory=dict)
+    last_replan_signature: str | None = None
+    stagnant_plan_cycles: int = 0
+    last_assessed_plan_version: int | None = None
+    pending_tasks: list[UUID] = Field(default_factory=list)
+    replan_count: int = 0
+    charged_tokens: int = 0
+    usage_version: int = 1
+    confirmed_input_tokens: int = 0
+    confirmed_output_tokens: int = 0
+    active_reserved_tokens: int = 0
+    unknown_tokens: int = 0
+    cost_configured: bool = False
+    model_calls: list[ModelCall] = Field(default_factory=list)
+    charged_searches: int = 0
+    charged_model_usd: Decimal = Decimal(0)
+    attempt_token_reservations: dict[UUID, int] = Field(default_factory=dict)
+    token_usage_complete: bool = True
+    issue: str | None = None
+    provider_pause: dict | None = None
+
+
+class ArchivedEvidence(BaseModel):
+    memory: EvidenceMemory
+    snapshot: SourceSnapshot
+    quote: str
+    claim: str

@@ -1,0 +1,22 @@
+# 排除本地虚拟环境、构建产物、数据库和凭证。
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 数据目录和环境变量文件由部署环境管理。
+.research-data/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.sqlite3
+
+# Local PostgreSQL binaries and private database credentials.
+.runtime/

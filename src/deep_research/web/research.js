@@ -1,0 +1,267 @@
+/* Research settings, human plan approval and the actual durable task tree. */
+(() => {
+  const depthNames = {quick:'快速',standard:'标准',deep:'深入',custom:'自定义'};
+  const sourceNames = {web:'联网',kb:'知识库',hybrid:'联邦混合'};
+  const taskNames = {pending:'待执行',blocked:'等待依赖',running:'执行中',verified:'已核验',gaps:'仍有缺口',
+    failed:'执行失败',stopped:'已停止',expanded:'已分派子任务',removed:'已移除',retry_wait:'等待重试'};
+  const stopNames = {requirements_met:'候选取证已满足',no_new_evidence:'未取得新证据',budget_exhausted:'达到尝试额度',
+    provider_failure:'服务调用失败',cancelled:'已停止',needs_help:'已交回协助请求'};
+  const actionNames = {search:'检索新资料',read:'阅读已有正文',reuse:'复用同伴发现',ask_help:'请求协助',finish:'提交当前结果'};
+  const handoffNames = {accepted:'验收通过',partial:'交付不足',needs_help:'等待协助',failed:'执行失败',cancelled:'已停止'};
+  let presetData = null;
+  let saved = {depth:'standard',source_mode:'web',review_plan:true};
+  let editors = [];
+  let editDirty = false;
+  let editorView = null;
+
+  function updateSettingsLabel() {
+    $('research-settings').textContent = depthNames[saved.depth] + ' · ' + (sourceNames[saved.source_mode] || '联网') + ' · ' + (saved.review_plan ? '审阅计划' : '自动执行');
+  }
+  function fillBudget(budget) {
+    $('research-searches').value = budget.max_search_calls;
+    $('research-minutes').value = budget.max_elapsed_seconds === null ? '' : budget.max_elapsed_seconds / 60;
+    $('research-tokens').value = budget.max_model_tokens || '';
+    $('research-parallel').value = budget.max_parallel_tasks;
+    $('research-replans').value = budget.max_replans;
+  }
+  function depthDescription() {
+    const preset = presetData?.presets[$('research-depth').value];
+    $('research-depth-description').textContent = preset
+      ? '初始目标最多 ' + preset.tasks + ' 个任务，每次尝试最多 ' + preset.rounds + ' 轮取证；额度可按需要调整。'
+      : '使用自定义额度；默认最多 6 个初始任务、每次尝试 3 轮取证。必答问题始终保留覆盖。';
+  }
+
+  async function refreshKnowledge() {
+    try {
+      const data = await api('/api/knowledge/documents');
+      const documents = data.documents || [];
+      $('kb-stats').textContent = documents.length + ' 篇 / ' + documents.reduce((total, item) => total + item.chunks, 0) + ' 段';
+      $('kb-list').replaceChildren(...documents.map((item) => {
+        const row = document.createElement('li');
+        row.append(item.filename + '（' + item.chunks + ' 段）');
+        const remove = document.createElement('button');
+        remove.type = 'button'; remove.className = 'secondary'; remove.textContent = '删除';
+        remove.addEventListener('click', async () => {
+          try { await api('/api/knowledge/documents/' + encodeURIComponent(item.id), {method:'DELETE'}); await refreshKnowledge(); }
+          catch (error) { $('kb-status').textContent = error.message; }
+        });
+        row.append(remove); return row;
+      }));
+    } catch (error) { $('kb-status').textContent = error.message; }
+  }
+  $('kb-upload').addEventListener('click', async () => {
+    const files = [...($('kb-file').files || [])];
+    if (!files.length) return;
+    $('kb-status').textContent = '上传中…';
+    try {
+      for (const file of files) {
+        const form = new FormData(); form.append('file', file);
+        await api('/api/knowledge/documents', {method:'POST', body:form});
+      }
+      $('kb-status').textContent = '已上传'; $('kb-file').value = ''; await refreshKnowledge();
+    } catch (error) { $('kb-status').textContent = error.message; }
+  });
+  $('research-settings').addEventListener('click', async () => {
+    try {
+      presetData ||= await api('/api/runs/options');
+      $('research-depth').value = saved.depth;
+      $('research-source').value = saved.source_mode || 'web';
+      $('research-review').checked = saved.review_plan;
+      refreshKnowledge();
+      fillBudget(saved.budget || presetData.presets[saved.depth]?.budget || presetData.default_budget);
+      depthDescription(); $('research-options-error').textContent = ''; $('research-dialog').showModal();
+    } catch(error) { notice(error.message); }
+  });
+  $('research-depth').addEventListener('change', () => {
+    fillBudget(presetData.presets[$('research-depth').value]?.budget || presetData.default_budget);
+    depthDescription();
+  });
+  $('research-options-cancel').addEventListener('click', () => $('research-dialog').close());
+  $('research-options-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const minutes = $('research-minutes').value;
+    const tokens = $('research-tokens').value;
+    saved = {depth:$('research-depth').value,source_mode:$('research-source').value,review_plan:$('research-review').checked,
+      budget:{max_search_calls:Number($('research-searches').value),max_elapsed_seconds:minutes ? Math.max(1,Math.round(Number(minutes)*60)) : null,
+        max_model_tokens:tokens ? Number(tokens) : null,max_parallel_tasks:Number($('research-parallel').value),
+        max_replans:Number($('research-replans').value),max_model_cost_usd:null}};
+    updateSettingsLabel(); $('research-dialog').close();
+  });
+
+  function field(parent, text, control) {
+    const label = node('label', text); label.append(control); parent.append(label); return control;
+  }
+  function input(value, maximum, disabled = false) {
+    const control = node('input'); control.value = value; control.maxLength = maximum; control.required = true;
+    control.disabled = disabled; return control;
+  }
+  function renderEditor(view, data) {
+    const waiting = data.run.status === 'awaiting_plan';
+    $('plan-review').hidden = !waiting;
+    if (!waiting) { view.planEditKey = null; return; }
+    const key = view.id + ':' + data.plan.version;
+    if (view.planEditKey === key) return;
+    view.planEditKey = key; editorView = view; editDirty = false; editors = [];
+    $('plan-edit-error').textContent = ''; $('plan-edit-note').value = '';
+    $('allocation-edit-basis').value = data.plan.allocation_basis || '按可独立回答的研究子问题分工';
+    $('plan-review-summary').textContent = '计划第 ' + data.plan.version + ' 版 · ' + depthNames[data.depth] +
+      '调研。剩余额度最多允许 ' + Math.max(0,data.run.budget.max_search_calls-data.usage.searches) +
+      ' 次检索/提取，并非预计实际消耗。可调整任务、取证要求、检索词，或移除未执行任务。批准后继续，等待期间不计时。';
+    const tasks = data.tasks.filter(t => data.plan.task_ids.includes(t.id));
+    const attempted = new Set(data.attempts.map(a => a.task_id));
+    const treeRows = new Map(data.task_tree.map(row => [row.task.id,row]));
+    $('plan-edit-tasks').replaceChildren(...tasks.map((task,index) => {
+      const row = treeRows.get(task.id);
+      const immutable = attempted.has(task.id) || ['expanded','stopped'].includes(row.status);
+      const pending = ['pending','blocked'].includes(row.status);
+      const group = node(immutable ? 'details' : 'fieldset',undefined,'plan-editor');
+      group.append(node(immutable ? 'summary' : 'legend','任务 ' + (index+1) + (task.parent_task_id ? ' · 子任务' : '') + (immutable ? ' · 已执行（展开查看）' : '')));
+      const question = field(group,'研究问题',input(task.question,1200,immutable));
+      const responsibility = field(group,'负责范围',input(task.responsibility || (immutable ? '' : task.question),1000,immutable));
+      const exclusions = node('textarea'); exclusions.rows = 2; exclusions.maxLength = 2407; exclusions.disabled = immutable;
+      exclusions.value = (task.exclusions || []).join('\n'); exclusions.placeholder = '每行一项，可留空；最多 8 项';
+      field(group,'排除范围',exclusions);
+      const deliverable = field(group,'交付内容',input(task.deliverable || (immutable ? '' : task.completion_condition),1000,immutable));
+      const query = field(group,'下一次检索词',input(data.planned_queries?.[task.id] || task.initial_queries[0] || task.question,400,!pending));
+      const dependencies = node('select'); dependencies.multiple = true; dependencies.disabled = immutable;
+      dependencies.setAttribute('aria-label','任务 ' + (index+1) + ' 的依赖');
+      for (const other of tasks.filter(t => t.id !== task.id)) {
+        const option = node('option',other.question); option.value = other.id; option.selected = task.depends_on.includes(other.id); dependencies.append(option);
+      }
+      if (dependencies.children.length) field(group,'依赖任务（可多选，无需依赖可不选）',dependencies);
+      const requirements = task.requirements.map(requirement => {
+        const description = field(group,'取证要求',input(requirement.description,1200,immutable || Boolean(task.parent_task_id)));
+        const minimum = input(requirement.min_independent_sources,3,immutable || Boolean(task.parent_task_id));
+        minimum.type = 'number'; minimum.min = '1'; minimum.max = '10';
+        field(group,'至少需要的不同来源数',minimum);
+        return {original:requirement,description,minimum};
+      });
+      const remove = node('input'); remove.type = 'checkbox'; remove.disabled = immutable;
+      const removeLabel = node('label',undefined,'remove-task'); removeLabel.append(remove,document.createTextNode('从本次研究范围移除此任务')); group.append(removeLabel);
+      if (row.reason) group.append(node('p',row.reason));
+      editors.push({task,question,query,dependencies,requirements,remove,responsibility,exclusions,deliverable});
+      return group;
+    }));
+  }
+  $('plan-review-form').addEventListener('input', () => { editDirty = true; });
+  $('plan-review-form').addEventListener('change', () => { editDirty = true; });
+  $('plan-review-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const view = editorView;
+    if (!view || !current(view)) return;
+    $('plan-save').disabled = true;
+    const body = {version:view.runData.plan.version,note:$('plan-edit-note').value,allocation_basis:$('allocation-edit-basis').value,tasks:editors.filter(row => !row.remove.checked).map(row => ({
+      id:row.task.id,question:row.question.value,query:row.query.value,
+      responsibility:row.responsibility.value,exclusions:row.exclusions.value.split('\n').map(value => value.trim()).filter(Boolean),deliverable:row.deliverable.value,
+      depends_on:[...row.dependencies.selectedOptions].map(option => option.value),
+      requirements:row.requirements.map(r => ({...r.original,description:r.description.value,min_independent_sources:Number(r.minimum.value)}))}))};
+    try {
+      await api(runPath(view.id,'/plan'),{method:'PUT',body,signal:view.controller.signal});
+      if (current(view)) await refreshRun(view);
+    } catch(error) { if (current(view)) $('plan-edit-error').textContent = error.message; }
+    finally { $('plan-save').disabled = false; }
+  });
+  $('plan-approve').addEventListener('click', async () => {
+    const view = editorView;
+    if (!view || !current(view)) return;
+    if (editDirty) { $('plan-edit-error').textContent = '请先保存修改，再批准当前版本。'; return; }
+    $('plan-approve').disabled = true;
+    try {
+      await api(runPath(view.id,'/plan/approve'),{method:'POST',body:{version:view.runData.plan.version},signal:view.controller.signal});
+      if (current(view)) await openRun(view.conversationId,view.id);
+    } catch(error) { if (current(view)) $('plan-edit-error').textContent = error.message; }
+    finally { $('plan-approve').disabled = false; }
+  });
+
+  function renderTree(view, data) {
+    const rows = data.task_tree || [];
+    const opened = new Set([...$('tasks').querySelectorAll('details[open][data-view]')].map(item => item.dataset.view));
+    function disclosure(taskId,kind,title) {
+      const item=node('details',undefined,'task-meta'); item.dataset.view=taskId+':'+kind;item.open=opened.has(item.dataset.view);
+      item.append(node('summary',title));return item;
+    }
+    const active = rows.filter(row => !['expanded','removed'].includes(row.status));
+    const received = active.filter(row => ['verified','gaps','failed','stopped'].includes(row.status)).length;
+    const accepted=active.filter(row=>row.handoff?.state==='accepted' || (!row.handoff && row.status==='verified')).length;
+    $('progress-count').textContent = active.length ? '验收通过 '+accepted+' / '+active.length+' · 已交回 '+received : '';
+    $('completion').max = active.length || 1; $('completion').value = accepted; $('completion').hidden = !active.length;
+    const visited = new Set();
+    function branch(row,number) {
+      visited.add(row.task.id);
+      const li = node('li',undefined,'task-branch');
+      const head = node('div',undefined,'task-head');
+      const rateLimited=row.status==='failed' && row.error?.message?.includes('HTTP 429');
+      const failureLabel=rateLimited?(row.error.message.includes('MCP')?'搜索工具限流':'模型限流'):(taskNames[row.status] || row.status);
+      head.append(node('span','任务 ' + number + ' · ' + row.task.question,'task-label'),tag(failureLabel,row.status)); li.append(head);
+      li.append(node('p','尝试 ' + row.attempts + ' 次 · 候选发现 ' + row.findings + ' 条 · 检索/提取 ' + row.searches + ' 次 · ' + row.tokens + ' Token','task-meta'));
+      if (row.handoff) {
+        const text = row.handoff.state==='partial' && !row.handoff.reviewed_at ? '待总控验收' : handoffNames[row.handoff.state];
+        li.append(node('p','交接：'+(text || row.handoff.state)+(row.retries ? ' · 本周期自动重试 '+row.retries+' 次' : ''),'task-meta'));
+      }
+      if (row.decisions?.length) {
+        const last=row.decisions.at(-1);
+        const detail=disclosure(row.task.id,'decisions','动作记录 · '+(actionNames[last.action] || last.action));
+        const list=node('ol');
+        for (const decision of row.decisions) list.append(node('li','第 '+decision.step+' 步：'+(actionNames[decision.action]||decision.action)+'；'+decision.reason));
+        detail.append(list);li.append(detail);
+      }
+      if (row.progress?.length) {
+        const total=row.progress.reduce((value,p)=>({sources:value.sources+p.new_sources,evidence:value.evidence+p.new_evidence,resolved:value.resolved+p.resolved_requirements}),{sources:0,evidence:0,resolved:0});
+        li.append(node('p','本次进展：新增来源 '+total.sources+' · 新增原文证据 '+total.evidence+' · 已补要求 '+total.resolved,'task-meta'));
+      }
+      if (row.task.responsibility || row.task.exclusions?.length || row.task.deliverable) {
+        const boundary = disclosure(row.task.id,'contract','职责与交付');
+        boundary.append(node('p','负责：' + (row.task.responsibility || row.task.question)));
+        if (row.task.exclusions?.length) boundary.append(node('p','排除：' + row.task.exclusions.join('；')));
+        boundary.append(node('p','交付：' + (row.task.deliverable || row.task.completion_condition))); li.append(boundary);
+      }
+      if (row.reason || row.stop_reason) li.append(node('p',row.reason || row.error?.message || stopNames[row.stop_reason] || row.stop_reason,'task-meta'));
+      if (row.gaps.length && row.status !== 'removed') {
+        const detail = disclosure(row.task.id,'gaps','待核实 ' + row.gaps.length + ' 项');
+        const list = node('ul',undefined,'task-gap'); for (const gap of row.gaps) list.append(node('li',gap)); detail.append(list); li.append(detail);
+      }
+      if (data.run.status === 'running' && ['pending','blocked','running','retry_wait'].includes(row.status)) {
+        const stop = makeButton('停止此任务',async () => {
+          stop.disabled = true;
+          try { await api(runPath(view.id,'/tasks/'+encodeURIComponent(row.task.id)+'/stop'),{method:'POST',signal:view.controller.signal}); if (current(view)) await refreshRun(view); }
+          catch(error) { if (current(view)) notice(error.message); }
+          finally { stop.disabled = false; }
+        },'secondary task-stop'); li.append(stop);
+      }
+      const children = rows.filter(other => other.task.parent_task_id === row.task.id && !visited.has(other.task.id));
+      if (children.length) { const list = node('ul',undefined,'task-children'); children.forEach((child,index) => list.append(branch(child,number+'.'+(index+1)))); li.append(list); }
+      return li;
+    }
+    $('tasks').replaceChildren(...rows.filter(row => !row.task.parent_task_id).map((row,index) => branch(row,String(index+1))));
+  }
+  window.researchControls = {
+    options:() => structuredClone(saved),
+    render(view,data) {
+      if (!view.researchSettingsInitialized) {
+        saved = {depth:data.depth,source_mode:data.source_mode || 'web',review_plan:data.review_plan,budget:data.run.budget}; updateSettingsLabel(); view.researchSettingsInitialized = true;
+      }
+      const budget = data.run.budget;
+      $('scheduler-status').hidden = !data.tasks.length;
+      const scheduler=data.scheduler || {};
+      $('scheduler-status').textContent='总控调度：运行中 '+(scheduler.active_attempts || 0)+' / '+(scheduler.parallel_limit || budget.max_parallel_tasks)+' · 待处理 '+(scheduler.pending_tasks || 0)+' · 连续无收益计划 '+(scheduler.stagnant_cycles || 0);
+      const messages=data.agent_messages || [];
+      $('agent-collaboration').hidden=!messages.length;
+      const names=new Map(data.tasks.map(t=>[t.id,t.question]));
+      $('agent-messages').replaceChildren(...messages.map(message=>{
+        const row=node('li');
+        const kind={help:'求助',handoff:'交接',blocked:'依赖受阻'}[message.kind] || message.kind;
+        row.append(node('strong',kind+' · '+(names.get(message.sender_task_id) || '子任务')+' → '+(names.get(message.receiver_task_id) || '总控')));
+        const content=message.content.replace(/^(accepted|partial|needs_help|failed|cancelled)：/,(_,key)=>(handoffNames[key] || key)+'：');
+        row.append(node('p',content),node('span',message.handled?'已处理':'待处理'));return row;
+      }));
+      $('allocation-summary').hidden = !data.plan;
+      $('allocation-basis').textContent = data.plan?.allocation_basis || '按可独立回答的研究子问题分工';
+      $('allocation-notes').replaceChildren(...(data.plan?.allocation_notes || []).map(text => node('li',text)));
+      $('budget-progress').textContent = depthNames[data.depth] + ' · 本轮检索/提取 ' + data.usage.searches + '/' + budget.max_search_calls +
+        ' · 已执行 ' + Math.floor(data.elapsed_seconds || 0) + ' 秒/' + (budget.max_elapsed_seconds === null ? '不限' : budget.max_elapsed_seconds + ' 秒') +
+        ' · Token 预算 ' + data.usage.budget_tokens + '/' + (budget.max_model_tokens ?? '不限') +
+        ' · 资料复用 ' + (data.reuse?.retrieval || 0) + ' 次 · 发现复用 ' + (data.reuse?.findings || 0) + ' 条';
+      renderEditor(view,data); renderTree(view,data);
+    }
+  };
+})();

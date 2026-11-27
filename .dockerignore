@@ -1,0 +1,11 @@
+# 构建镜像需要源码与打包配置，凭证和运行数据通过环境传入。
+.git
+.venv
+**/__pycache__
+**/*.egg-info
+# 运行状态和密钥通过部署配置注入，不进入镜像层。
+.env
+.research-data
+
+# Local PostgreSQL binaries and private database credentials.
+.runtime/

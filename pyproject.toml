@@ -1,0 +1,39 @@
+# Build configuration and the runtime dependencies shared by the API and worker.
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deep-research"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "pydantic>=2.8,<3",
+    "pydantic-settings>=2.8,<3",
+    "httpx[socks]>=0.28,<1",
+    "mcp>=1.30,<2",
+    "langgraph>=1.2,<2",
+    "langgraph-checkpoint-sqlite>=3.1,<4",
+    "langgraph-checkpoint-postgres>=3.2,<4",
+    "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.3,<4",
+    "redis>=5,<9",
+    "chromadb>=1.5,<2",
+    "pypdf>=5,<8",
+    "python-docx>=1,<2",
+]
+
+[project.optional-dependencies]
+local-embeddings = ["sentence-transformers>=5,<6"]
+
+[project.scripts]
+deep-research-worker = "deep_research.worker:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+# 将网页和 SQL 迁移一起装进 wheel，便于容器从安装后的包启动。
+deep_research = ["web/*.html", "web/*.css", "web/*.js", "persistence/migrations/*.sql"]

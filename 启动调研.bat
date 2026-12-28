@@ -28,6 +28,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
+start "Deep Research Ingestion" /min "%CONDA_PREFIX%\python.exe" -m deep_research.worker --lane ingestion
 start "Deep Research Interactive" cmd /k ""%CONDA_PREFIX%\python.exe" -m deep_research.worker --lane interactive"
 start "Deep Research Worker" cmd /k ""%CONDA_PREFIX%\python.exe" -m deep_research.worker --lane research"
 "%CONDA_PREFIX%\python.exe" -m uvicorn deep_research.api.app:app --host 127.0.0.1 --port 8000

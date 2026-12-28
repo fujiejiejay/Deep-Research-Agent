@@ -15,6 +15,7 @@ from ..domain.task import AttemptStatus
 from .database import Database, Transaction
 from .records import RunRecord
 from .queue import admit, owner_lock
+from .source_texts import attach
 from .redis_queue import RedisQueue
 
 
@@ -68,6 +69,21 @@ class InvalidTransition(Exception):
     pass
 
 
+def validate_mode(settings, source_mode: str) -> str:
+    if source_mode not in {'web', 'kb', 'hybrid', 'library'}:
+        raise InvalidTransition('未知的检索范围')
+    if source_mode != 'web' and not settings.local_embeddings_enabled:
+        raise InvalidTransition('知识库检索需要启用本地嵌入 RESEARCH_LOCAL_EMBEDDINGS_ENABLED=true')
+    if source_mode == "hybrid" and not settings.allow_hybrid:
+        raise InvalidTransition("服务端已禁止内部资料与联网混合检索")
+    if source_mode != "web" and settings.private_model_hosts:
+        from urllib.parse import urlsplit
+        for endpoint in (settings.model_base_url, settings.fallback_base_url):
+            if endpoint and urlsplit(endpoint).hostname not in settings.private_model_hosts:
+                raise InvalidTransition("知识库只能使用允许的模型服务")
+    return 'kb' if source_mode == 'library' else source_mode
+
+
 class RunRepository:
     lease_seconds = 60
 
@@ -80,17 +96,33 @@ class RunRepository:
             except Exception:
                 log.exception("Redis queue unavailable; falling back to PostgreSQL claim")
 
+    @staticmethod
+    def replay(tx, owner_id, run_id, request):
+        if request is None:
+            return None
+        key, fingerprint = request
+        inserted = tx.run("INSERT INTO research_requests(owner_id,request_key,fingerprint,run_id) "
+                          "VALUES(?,?,?,?) ON CONFLICT(owner_id,request_key) DO NOTHING",
+                          (str(owner_id), key, fingerprint, str(run_id)))
+        if inserted.rowcount:
+            return None
+        row = tx.run("SELECT q.fingerprint,r.payload FROM research_requests q LEFT JOIN research_runs r "
+                     "ON r.id=q.run_id AND r.owner_id=q.owner_id AND r.deleted_at IS NULL "
+                     "WHERE q.owner_id=? AND q.request_key=?", (str(owner_id), key)).fetchone()
+        if not row or row['fingerprint'] != fingerprint or not row['payload']:
+            raise InvalidTransition('幂等键已用于其他请求或已删除的任务')
+        return RunRecord.model_validate_json(row['payload'])
+
     def create(self, run: ResearchRun, *, request_kind: str = "research", source_mode: str = 'web',
-               depth: str = 'custom', review_plan: bool = False) -> RunRecord:
-        if source_mode not in {'web', 'kb', 'hybrid', 'library'}:
-            raise InvalidTransition('未知的检索范围')
-        source_mode = 'kb' if source_mode == 'library' else source_mode
-        if source_mode in {'kb', 'hybrid'} and not self.database.settings.local_embeddings_enabled:
-            raise InvalidTransition('知识库检索需要启用本地嵌入 RESEARCH_LOCAL_EMBEDDINGS_ENABLED=true')
+               depth: str = 'custom', review_plan: bool = False, request=None) -> RunRecord:
+        source_mode = validate_mode(self.database.settings, source_mode)
         record = RunRecord(run=run, mode=self.database.settings.mode, conversation_id=run.id, request_kind=request_kind,
                            usage_version=2, source_mode=source_mode,
                            depth=depth, require_plan_review=review_plan)
         with self.database.transaction(write=True) as tx:
+            prior = self.replay(tx, run.owner_id, run.id, request)
+            if prior:
+                return attach(self.database, prior)
             admit(tx,run.owner_id,self.database.settings.queue_capacity)
             record.scheduler.lane='interactive' if request_kind in {'message','follow_up'} else 'research'
             record.scheduler.enqueued_at=time.time()
@@ -110,22 +142,40 @@ class RunRepository:
             ).fetchone()
         if row is None:
             raise RunNotFound
-        return RunRecord.model_validate_json(row["payload"])
+        return attach(self.database, RunRecord.model_validate_json(row["payload"]))
 
     def list_recent(self, owner_id: UUID, limit: int = 30) -> list[ResearchRun]:
         with self.database.transaction() as tx:
+            # 列表只取 run 摘要，避免反序列化每次运行的证据、报告等完整 payload。
+            run_json = "payload::jsonb ->> 'run'" if tx.postgres else "json_extract(payload, '$.run')"
             rows = tx.run(
-                "SELECT payload FROM research_runs WHERE owner_id=? AND mode='live' AND deleted_at IS NULL ORDER BY changed_at DESC LIMIT ?",
+                "SELECT " + run_json + " AS run FROM research_runs WHERE owner_id=? AND mode='live' AND deleted_at IS NULL ORDER BY changed_at DESC LIMIT ?",
                 (str(owner_id), limit),
             ).fetchall()
-        return [RunRecord.model_validate_json(row["payload"]).run for row in rows]
+        return [ResearchRun.model_validate_json(row["run"]) for row in rows]
+
+    def status(self, run_id: UUID, owner_id: UUID) -> RunStatus:
+        """只读状态列，供 SSE 轮询等只需判断终态的调用方使用。"""
+        with self.database.transaction() as tx:
+            row = tx.run(
+                "SELECT status FROM research_runs WHERE id=? AND owner_id=? AND mode='live' AND deleted_at IS NULL",
+                (str(run_id), str(owner_id)),
+            ).fetchone()
+        if row is None:
+            raise RunNotFound
+        return RunStatus(row["status"])
 
     def change(
         self, run_id: UUID, owner_id: UUID, apply: Callable[[RunRecord], None],
         *, lease: str | None = None, event: tuple[str, dict] | None = None,
-        exclusive_conversation: bool = False,
+        exclusive_conversation: bool = False, commit_effect=None,
     ) -> RunRecord:
         with self.database.transaction(write=True) as tx:
+            if commit_effect is not None:
+                # Lock the conversation root before the child, as in delete/forget.
+                tx.run("SELECT id FROM research_runs WHERE owner_id=? AND id=(SELECT conversation_id "
+                       "FROM research_runs WHERE id=? AND owner_id=?)" + tx.row_lock,
+                       (str(owner_id), str(run_id), str(owner_id))).fetchone()
             if exclusive_conversation:
                 admit(tx,owner_id,self.database.settings.queue_capacity,run_id)
                 target = tx.run('SELECT conversation_id FROM research_runs WHERE id=? AND owner_id=? AND deleted_at IS NULL',
@@ -149,9 +199,26 @@ class RunRepository:
                 raise RunNotFound
             if lease is not None and (row["lease"] != lease or (row["lease_until"] or 0) < time.time()):
                 raise LeaseLost
-            record = RunRecord.model_validate_json(row["payload"])
+            record = attach(self.database, RunRecord.model_validate_json(row["payload"]), tx)
             prior_status=record.run.status
+            prior_publication = record.report.published_at if record.report else None
             apply(record)
+            if commit_effect is not None:
+                commit_effect(tx, record)
+            if (record.report and record.report.published_at and record.markdown
+                    and record.report.published_at != prior_publication and not record.cancel_requested):
+                tx.run("INSERT INTO research_publications(run_id,cycle,published_at,verification,markdown) "
+                       "VALUES(?,?,?,?,?) ON CONFLICT(run_id,cycle) DO NOTHING",
+                       (str(run_id), record.cycle, record.report.published_at.isoformat(),
+                        record.report.verification, record.markdown))
+            # 来源正文与 payload 在同一事务写入；payload 本身不再包含正文。
+            for snapshot_id, text in record.texts.pending_items():
+                tx.run(
+                    "INSERT INTO research_source_texts (run_id, snapshot_id, text) VALUES (?, ?, ?) "
+                    "ON CONFLICT (run_id, snapshot_id) DO UPDATE SET text=excluded.text",
+                    (str(run_id), snapshot_id, text),
+                )
+            record.texts.clear_pending()
             if record.run.status==RunStatus.QUEUED and prior_status!=RunStatus.QUEUED and record.scheduler.enqueued_at is None:
                 record.scheduler.enqueued_at=time.time()
             record.run = replace(record.run, updated_at=now())
@@ -161,6 +228,7 @@ class RunRepository:
             )
             if event is not None:
                 self._event(tx, run_id, *event)
+        attach(self.database, record)
         self._sync_queue(record, lease)
         return record
 

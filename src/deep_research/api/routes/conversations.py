@@ -2,7 +2,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Header, Depends, Query, Response
 from pydantic import BaseModel, Field, ConfigDict
 
 from ...bootstrap import Application
@@ -12,7 +12,7 @@ from ...services.conversations import evidence_catalog
 from ...services.usage import usage_summary
 from ...services.reports import report_has_results
 from ...services.control import ResearchOptions, resolve_budget
-from ..dependencies import application, owner
+from ..dependencies import application, owner, request_identity
 
 router = APIRouter(prefix='/api/conversations', tags=['conversations'])
 App = Annotated[Application, Depends(application)]
@@ -55,11 +55,12 @@ def get_conversation(conversation_id: UUID, app: App, owner_id: Owner):
 
 
 @router.post('/{conversation_id}/messages', status_code=202)
-def follow_up(conversation_id: UUID, body: FollowUpRequest, app: App, owner_id: Owner):
+def follow_up(conversation_id: UUID, body: FollowUpRequest, app: App, owner_id: Owner,
+               idempotency_key: str | None = Header(None, min_length=1, max_length=128, pattern=r"^[!-~]+$")):
     return ConversationRepository(app.database).add_turn(conversation_id, owner_id, body.question,
         force_research=body.force_research,
         budget=resolve_budget(body, app.settings.default_budget), depth=body.depth, review_plan=body.review_plan,
-        source_mode=body.source_mode).run
+        source_mode=body.source_mode, request=request_identity(idempotency_key, body, conversation_id)).run
 
 
 @router.delete('/{conversation_id}', status_code=204)

@@ -37,11 +37,14 @@ def _review_batch(ctx: Execution, task_id: UUID, findings) -> bool:
     record = ctx.read()
     task = record.tasks[task_id]
     evidence_rows = {}
+    texts = {}
     for finding in findings:
         for key in finding.evidence_ids:
             evidence = record.evidence[key]
             source = record.snapshots[evidence.snapshot_id]
-            if record.texts[evidence.snapshot_id][evidence.start_offset:evidence.end_offset] == evidence.quote:
+            if evidence.snapshot_id not in texts:
+                texts[evidence.snapshot_id] = record.texts.get(evidence.snapshot_id, '')
+            if texts[evidence.snapshot_id][evidence.start_offset:evidence.end_offset] == evidence.quote:
                 evidence_rows[key] = {"id": str(key), "quote": evidence.quote, "url": str(source.url),
                                       "title": source.title, "retrieved_on": source.retrieved_at.date().isoformat(),
                                       "published_on": source.published_on.isoformat() if source.published_on else None,
@@ -61,8 +64,8 @@ def _review_batch(ctx: Execution, task_id: UUID, findings) -> bool:
             "evidence": list(evidence_rows.values())}, Review)
     except (ProviderError, StopResearch) as error:
         ctx._failed_verifications.add(batch_key)
-        def note_failure(current):
-            current.issue = str(error)
+        def note_failure(current, message=str(error)):
+            current.issue = message
         ctx.change(note_failure, "verify", message="部分结论待核验", task_id=str(task_id))
         return False
 

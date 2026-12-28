@@ -362,13 +362,22 @@ dialog blockquote { margin: 15px 0; padding: 12px 14px; border-left: 3px solid #
             <p id="budget-progress" class="budget-progress"></p>
             <p id="scheduler-status" class="task-meta" hidden></p>
             <ul class="task-list" id="tasks" aria-label="研究任务树"></ul>
+            <details id="dependencies" class="task-meta" hidden><summary>任务依赖与研究进展</summary><ol id="dependency-list"></ol></details>
             <details id="agent-collaboration" class="task-meta" hidden><summary>协作与交接</summary><ol id="agent-messages" class="agent-message-list"></ol></details>
             <details class="log"><summary>执行记录</summary><ol id="events" class="event-list"></ol></details>
 
           </section>
           <article class="panel report" id="report" hidden aria-labelledby="report-title">
-            <div class="section-head"><h2 id="report-title">调研报告</h2><button class="secondary" type="button" id="export">下载 Markdown</button></div>
+            <div class="section-head"><h2 id="report-title">调研报告</h2><div class="plan-actions">
+              <button class="secondary" type="button" id="export">Markdown</button>
+              <button class="secondary" type="button" id="word-export">Word</button>
+              <button class="secondary" type="button" id="print-report">打印 / PDF</button>
+            </div></div>
             <p class="report-note" id="report-note" hidden></p>
+            <details id="versions" hidden><summary>已发布版本</summary>
+              <div id="version-list" class="plan-actions"></div>
+              <pre id="version-preview" style="white-space:pre-wrap;max-height:420px;overflow:auto"></pre>
+            </details>
             <div id="report-body"></div>
           </article>
         </div>
@@ -399,6 +408,11 @@ dialog blockquote { margin: 15px 0; padding: 12px 14px; border-left: 3px solid #
       <button id="kb-upload" type="button" class="secondary">上传文档</button>
       <p id="kb-status" role="status"></p>
       <ul id="kb-list" class="knowledge-list"></ul>
+      <details><summary>测试知识库检索</summary>
+        <input id="kb-query" placeholder="输入检索问题" maxlength="300">
+        <button type="button" id="kb-preview" class="secondary">查看召回片段</button>
+        <ol id="kb-hits" class="knowledge-list"></ol>
+      </details>
     </div>
     <label>累计检索与正文提取次数<input id="research-searches" type="number" min="0" required></label>
     <label>累计执行时间（分钟，留空为不限）<input id="research-minutes" type="number" min="0.02" step="any" placeholder="不限"></label>
@@ -503,11 +517,13 @@ function headers(extra = {}) {
   return result;
 }
 
-async function api(path, { method = "GET", body, signal, raw = false } = {}) {
+async function api(path, { method = "GET", body, signal, raw = false, requestKey } = {}) {
   const isForm = body instanceof FormData;
+  const requestHeaders = headers(body === undefined || isForm ? {} : { "Content-Type": "application/json" });
+  if (requestKey) requestHeaders.set("Idempotency-Key", requestKey);
   const response = await fetch(path, {
     method, signal, cache: "no-store",
-    headers: headers(body === undefined || isForm ? {} : { "Content-Type": "application/json" }),
+    headers: requestHeaders,
     body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
   });
   if (!response.ok) {
@@ -726,7 +742,8 @@ function showSource(entry) {
     ? "查阅于 " + new Date(entry.source.retrieved_at).toLocaleString("zh-CN")
     : "来源未提供查阅时间";
   $("source-quote").textContent = entry.evidence.quote;
-  const url = safeWebLink(entry.source.url);
+  const url = entry.source.kind === "user_provided" ? null : safeWebLink(entry.source.url);
+  $("source-meta").textContent += " · 原文位置 " + entry.evidence.start_offset + "–" + entry.evidence.end_offset;
   $("source-link").hidden = !url;
   if (url) $("source-link").href = url;
   else $("source-link").removeAttribute("href");
@@ -738,8 +755,23 @@ function renderReport(view, payload) {
   view.report = payload;
   view.reportKey = payload.report.id;
   const coverage = payload.report.coverage === "partial" ? "部分完成，仍有内容待核实。" : "";
-  $("report-note").textContent = coverage;
-  $("report-note").hidden = !coverage;
+  const quality = payload.quality;
+  const state = {verified:'正文已复核', unavailable:'复核不可用，显示已核验事实', rejected:'正文复核未通过，显示已核验事实', facts_only:'仅展示已核验事实'};
+  $("report-note").textContent = [coverage, state[payload.report.verification], quality &&
+    quality.claims + " 条结论 · " + quality.sources + " 个来源 · " + quality.disputed + " 条争议 · " + quality.unanswered + " 个待核实问题"
+  ].filter(Boolean).join("　");
+  $("report-note").hidden = !$("report-note").textContent;
+  $("version-preview").textContent = "";
+  $("versions").hidden = !payload.versions?.length;
+  $("versions").open = false;
+  $("version-list").replaceChildren(...(payload.versions || []).map(item =>
+    makeButton("第 " + item.cycle + " 轮 · " + new Date(item.published_at).toLocaleString("zh-CN"), async () => {
+      try {
+        const response = await api(runPath(view.id, "/versions/" + item.cycle), {raw:true, signal:view.controller.signal});
+        const text = await response.text();
+        if (current(view)) $("version-preview").textContent = text;
+      } catch (error) { if (current(view)) notice(error.message); }
+    }, "secondary")));
   renderReportBody(payload, $("report-body"));
   $("report").hidden = false;
 }
@@ -1102,6 +1134,7 @@ function resizeInput() {
   $("question").style.height = Math.min(160, Math.max(56, $("question").scrollHeight)) + "px";
 }
 $("question").addEventListener("input", resizeInput);
+let pendingSubmission;
 $("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const question = $("question").value.trim();
@@ -1113,10 +1146,14 @@ $("composer").addEventListener("submit", async (event) => {
   notice("");
   try {
     const scope = {...(window.researchControls?.options() || {})};
+    const payload = JSON.stringify([view?.conversationId, question, scope]);
+    if (pendingSubmission?.payload !== payload) pendingSubmission = {payload, key:crypto.randomUUID()};
+    const requestKey = pendingSubmission.key;
     const run = view
-      ? await api(conversationPath(view.conversationId, "/messages"), {method:"POST", body:{question,...scope}, signal:view.controller.signal})
-      : await api("/api/runs", {method:"POST", body:{question,...scope}});
+      ? await api(conversationPath(view.conversationId, "/messages"), {method:"POST", requestKey, body:{question,...scope}, signal:view.controller.signal})
+      : await api("/api/runs", {method:"POST", requestKey, body:{question,...scope}});
     if (version !== screenVersion || (view && !current(view))) return;
+    pendingSubmission = null;
     $("question").value = "";
     resizeInput();
     showingDeleted = false;
@@ -1143,22 +1180,39 @@ $("settings").addEventListener("click", () => {
 $("token-form").addEventListener("submit", (event) => {
   event.preventDefault();
   authenticated = $("token").value.trim();
+  $("token").value = "";
+  savedToken = authenticated;
   try { sessionStorage.setItem("deep-research-access", authenticated); } catch { /* Keep it in page memory. */ }
   $("token-dialog").close();
   notice("");
-  if (selection) openRun(selection.conversationId,selection.id);
+  pendingSubmission = null;
+  if (!connected) initialize();
+  else if (selection) openRun(selection.conversationId,selection.id);
   else refreshHistory();
 });
-$("export").addEventListener("click", async () => {
+$("export").addEventListener("click", () => downloadReport("md"));
+$("word-export").addEventListener("click", () => downloadReport("docx"));
+$("print-report").addEventListener("click", () => {
+  const printable = window.open("", "_blank");
+  if (!printable) return notice("请允许浏览器打开打印窗口");
+  printable.opener = null;
+  printable.document.title = selection?.report?.report.title || "调研报告";
+  const body = printable.document.createElement("pre");
+  body.style.cssText = "font: 12pt/1.7 sans-serif; white-space:pre-wrap; overflow-wrap:anywhere";
+  body.textContent = selection?.report?.markdown || "";
+  printable.document.body.append(body);
+  printable.print();
+});
+async function downloadReport(format) {
   const view = selection;
   if (!view?.report) return;
   try {
-    const blob = await (await api(runPath(view.id, "/report.md"), { raw: true, signal: view.controller.signal })).blob();
+    const blob = await (await api(runPath(view.id, "/report." + format), { raw: true, signal: view.controller.signal })).blob();
     if (!current(view)) return;
     const objectUrl = URL.createObjectURL(blob);
     const download = node("a");
     download.href = objectUrl;
-    download.download = "research-" + view.id + ".md";
+    download.download = "research-" + view.id + "." + format;
     document.body.append(download);
     download.click();
     download.remove();
@@ -1166,10 +1220,10 @@ $("export").addEventListener("click", async () => {
   } catch (error) {
     if (current(view)) notice(error.message);
   }
-});
+}
 
 async function initialize() {
-  authenticated = savedToken;
+  authenticated ||= savedToken;
   renderHistory([]);
   $("send").disabled = true;
   if (!["http:", "https:"].includes(location.protocol)) {
@@ -1180,7 +1234,12 @@ async function initialize() {
   const controller = new AbortController();
   const deadline = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch("/health", { signal: controller.signal, cache: "no-store" });
+    const response = await fetch("/health", { signal: controller.signal, headers:headers(), cache: "no-store" });
+    if (response.status === 401) {
+      $("mode").textContent = "需要登录";
+      if (!$("token-dialog").open) $("token-dialog").showModal();
+      return;
+    }
     if (!response.ok) throw new Error("调研服务不可用");
     const health = await response.json();
     if (health.status !== "ok" || health.mode !== "live") throw new Error("在线调研服务尚未就绪");

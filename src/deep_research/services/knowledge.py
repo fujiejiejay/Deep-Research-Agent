@@ -86,9 +86,15 @@ def _parse(filename: str, content: bytes) -> list[tuple[int | None, str]]:
     if suffix == ".pdf":
         from pypdf import PdfReader
         reader = PdfReader(BytesIO(content))
+        if len(reader.pages) > 500:
+            raise KnowledgeError("PDF 超过 500 页")
         return [(index + 1, page.extract_text() or "") for index, page in enumerate(reader.pages)]
     if suffix == ".docx":
         from docx import Document
+        from zipfile import ZipFile
+        with ZipFile(BytesIO(content)) as archive:
+            if sum(item.file_size for item in archive.infolist()) > 80 * 1024 * 1024:
+                raise KnowledgeError("DOCX 解压后容量超过限制")
         document = Document(BytesIO(content))
         return [(None, "\n".join(paragraph.text for paragraph in document.paragraphs))]
     if suffix in {".md", ".markdown", ".txt"}:
@@ -195,12 +201,19 @@ class KnowledgeBase:
         return hits
 
 
-_instances: dict[str, KnowledgeBase] = {}
+_instances: dict[tuple[str, str], KnowledgeBase] = {}
 _lock = threading.Lock()
 
 
-def knowledge_for(settings: Settings) -> KnowledgeBase:
-    key = str(settings.data_path)
+def knowledge_for(settings: Settings, database=None):
+    if not settings.local_embeddings_enabled:
+        raise KnowledgeError("知识库需要启用本地嵌入模型")
+    if settings.knowledge_backend == "sql":
+        from .documents import DocumentIndex
+        if database is None:
+            raise KnowledgeError("共享知识库需要数据库连接")
+        return DocumentIndex(database)
+    key = (str(settings.data_path), settings.local_embeddings_model)
     with _lock:
         if key not in _instances:
             _instances[key] = KnowledgeBase(settings)

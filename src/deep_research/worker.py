@@ -13,7 +13,7 @@ from .domain.run import RunStatus
 from .graph.build import build_graph
 from .graph.nodes.research.build import build_research_graph
 from .persistence.checkpoints import open_checkpointer
-from .persistence.runs import LeaseLost, now, replace
+from .persistence.runs import LeaseLost, now, replace, validate_mode, InvalidTransition
 from .persistence import workers
 from .services.execution import Execution, StopResearch
 from .services.conversations import handle_follow_up
@@ -61,9 +61,9 @@ def worker_runtime(application: Application, lane: str = 'all'):
 def _finish_interrupted(ctx: Execution, message: str) -> None:
     def finish(record):
         record.issue = message
-        report = build_report(record)
+        report = None if record.cancel_requested else build_report(record)
         if report:
-            record.report = replace(report, published_at=now(), markdown_ref=f"run:{ctx.run_id}:markdown")
+            record.report = replace(report, verification="facts_only", published_at=now(), markdown_ref=f"run:{ctx.run_id}:markdown")
             record.markdown = render_markdown(record, record.report)
         else:
             record.report=None;record.markdown=None
@@ -82,7 +82,13 @@ def _finish_interrupted(ctx: Execution, message: str) -> None:
 
 
 def process_next(application: Application, provider, graph, research_graph, lane: str = 'all') -> bool:
-    claimed = application.runs.claim(application.settings.workspace_owner,lane)
+    owners = application.settings.workspaces
+    for _ in owners:
+        index = getattr(application, "_next_owner", 0)
+        application._next_owner = (index + 1) % len(owners)
+        claimed = application.runs.claim(owners[index], lane)
+        if claimed is not None:
+            break
     if claimed is None:
         return False
     record, lease = claimed
@@ -106,6 +112,11 @@ def process_next(application: Application, provider, graph, research_graph, lane
         if record.source_mode == 'library':
             _finish_interrupted(ctx, '旧知识库任务不再续跑，请新建知识库调研')
             return True
+        try:
+            validate_mode(application.settings, record.source_mode)
+        except InvalidTransition as error:
+            _finish_interrupted(ctx, str(error))
+            return True
         if record.scheduler.deferred_retries and record.scheduler.retry_deadline and time.time()>record.scheduler.retry_deadline:
             _finish_interrupted(ctx,'自动恢复期限已到，已保留进度，可调整预算后手动续跑')
             return True
@@ -120,7 +131,9 @@ def process_next(application: Application, provider, graph, research_graph, lane
         snapshot = graph.get_state(cfg)
         initial = None if snapshot.next else {"run_id": str(ctx.run_id)}
         # Each worker restart uses the existing checkpoint for this run cycle.
-        graph.invoke(initial, cfg, context=ctx, durability="sync")
+        from .services.telemetry import span
+        with span("research.graph", run_id=str(ctx.run_id), lane=lane, cycle=record.cycle):
+            graph.invoke(initial, cfg, context=ctx, durability="sync")
         if ctx._model_failure is not None:
             if not defer_model(ctx,ctx._model_failure):
                 _finish_interrupted(ctx,str(ctx._model_failure)+'；未安排后续自动恢复，已保留进度')
@@ -146,7 +159,7 @@ def process_next(application: Application, provider, graph, research_graph, lane
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Deep Research worker")
     parser.add_argument("--check", action="store_true", help="验证配置后退出，不领取任务、不调用接口")
-    parser.add_argument('--lane',choices=['all','interactive','research'],default='all',help='交互意图判断与长调研分离；all兼容单进程运行')
+    parser.add_argument('--lane',choices=['all','interactive','research','ingestion'],default='all',help='交互意图判断与长调研分离；all兼容单进程运行')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.check:
@@ -160,7 +173,23 @@ def main(argv: list[str] | None = None):
     stopping = threading.Event()
     for action in (signal.SIGTERM, signal.SIGINT):
         signal.signal(action, lambda *_: stopping.set())
+    if args.lane == "ingestion":
+        settings = Settings()
+        if not settings.local_embeddings_enabled or settings.knowledge_backend != "sql":
+            return
+        from .services.documents import DocumentIndex
+        application = assemble(settings)
+        index = DocumentIndex(application.database)
+        try:
+            while not stopping.is_set():
+                if not index.process_next():
+                    stopping.wait(1)
+        finally:
+            application.database.close()
+        return
     application = assemble()
+    from .services.telemetry import configure
+    configure(application.settings)
     with worker_runtime(application,args.lane) as (provider, graph, research_graph):
         while not stopping.is_set():
             try:

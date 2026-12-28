@@ -1,12 +1,19 @@
 # 在本机运行 PostgreSQL、API 和独立的调研 worker。
 x-app: &app
-  build: .
+  build:
+    context: .
+    args:
+      LOCAL_EMBEDDINGS: ${RESEARCH_LOCAL_EMBEDDINGS_ENABLED:-false}
+  volumes:
+    - ${RESEARCH_MODEL_CACHE:-./.model-cache}:/models:ro
   env_file: .env
   environment:
     RESEARCH_DATABASE_URL: postgresql://research:research-local@db:5432/research
     RESEARCH_DATA_DIR: /research-data
     # Enable only after mounting a pre-downloaded model cache and installing the optional dependency.
-    RESEARCH_LOCAL_EMBEDDINGS_ENABLED: "false"
+    RESEARCH_LOCAL_EMBEDDINGS_ENABLED: "${RESEARCH_LOCAL_EMBEDDINGS_ENABLED:-false}"
+    RESEARCH_KNOWLEDGE_BACKEND: sql
+    HF_HOME: /models
   depends_on:
     db:
       condition: service_healthy
@@ -34,6 +41,10 @@ services:
   worker:
     <<: *app
     command: ["deep-research-worker", "--lane", "research"]
+  ingestion:
+    <<: *app
+    command: ["deep-research-worker", "--lane", "ingestion"]
+    restart: on-failure
   interactive:
     <<: *app
     command: ["deep-research-worker", "--lane", "interactive"]

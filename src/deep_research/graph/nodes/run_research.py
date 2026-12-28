@@ -85,7 +85,7 @@ def _research_task(ctx:Execution,task_id:UUID)->UUID|None:
         if not cancelled:
             if attempt_elapsed(current.attempts[attempt.id])>=current.tasks[task_id].budget.max_elapsed_seconds:
                 status=AttemptStatus.FAILED;error=AttemptError(code='task_timeout',message=str(problem),retryable=True)
-            ctx.change(lambda r:r.task_reasons.update({task_id:str(problem)}),'budget_stop',message=str(problem),task_id=str(task_id))
+            ctx.change(lambda r, reason_text=str(problem): r.task_reasons.update({task_id: reason_text}),'budget_stop',message=str(problem),task_id=str(task_id))
     except ProviderError as problem:
         status,reason=AttemptStatus.FAILED,StopReason.PROVIDER_FAILURE
         error=AttemptError(code='provider_failure',message=str(problem),retryable=problem.retryable and (problem.retry_after or 0)<=30)

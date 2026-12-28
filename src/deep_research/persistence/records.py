@@ -20,10 +20,13 @@ class SearchHit(BaseModel):
     title: str
     text: str = ""
     published_on: date | None = None
+    # 正文单独存放在来源正文表；笔记里的命中元数据只带快照引用，不再重复保存正文。
+    snapshot_id: UUID | None = None
 
     @classmethod
     def from_snapshot(cls, source: SourceSnapshot, text: str):
-        return cls(url=str(source.url), title=source.title, text=text, published_on=source.published_on)
+        return cls(url=str(source.url), title=source.title, text=text, published_on=source.published_on,
+                   snapshot_id=source.id)
 
 
 class ResearchNotes(BaseModel):
@@ -43,6 +46,7 @@ class ResearchNotes(BaseModel):
 
 
 class ModelCall(BaseModel):
+    prices: tuple[float, float] | None = None
     id: UUID
     purpose: str
     model: str
@@ -109,7 +113,8 @@ class RunRecord(BaseModel):
     # 工作记录按尝试 ID 保存，避免一次重跑覆盖另一次。
     notebooks: dict[UUID, ResearchNotes] = Field(default_factory=dict)
     snapshots: dict[UUID, SourceSnapshot] = Field(default_factory=dict)
-    texts: dict[UUID, str] = Field(default_factory=dict)
+    # 来源正文不写入 payload；仓库读取时把该字段替换为按需访问 research_source_texts 的视图。
+    texts: dict[UUID, str] = Field(default_factory=dict, exclude=True)
     search_cache: dict[str, list[UUID]] = Field(default_factory=dict)
     empty_search_queries: list[str] = Field(default_factory=list)
     retrieval_reuses: int = 0

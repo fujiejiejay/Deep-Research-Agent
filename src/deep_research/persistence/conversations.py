@@ -7,8 +7,9 @@ from uuid import UUID, uuid4
 from ..domain.run import ResearchRun, RunStatus
 from .database import Database
 from .records import RunRecord
-from .runs import InvalidTransition, RunNotFound, RunRepository, now, replace
+from .runs import InvalidTransition, RunNotFound, RunRepository, now, replace, validate_mode
 from .queue import admit
+from .source_texts import attach
 
 ACTIVE = {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.AWAITING_CLARIFICATION, RunStatus.AWAITING_PLAN}
 
@@ -20,18 +21,17 @@ class ConversationRepository:
     def list(self, owner_id: UUID, *, deleted: bool = False, offset: int = 0, limit: int = 50) -> list[dict]:
         condition = 'IS NOT NULL' if deleted else 'IS NULL'
         with self.database.transaction() as tx:
+            # 侧栏列表只需要问题文本，不读出或反序列化每个根运行的完整 payload。
+            question = ("root.payload::jsonb -> 'run' ->> 'user_question'" if tx.postgres
+                        else "json_extract(root.payload, '$.run.user_question')")
             rows = tx.run(
-                'SELECT root.id, root.payload, MAX(turn.changed_at) AS activity, COUNT(turn.id) AS turns '
+                'SELECT root.id, ' + question + ' AS user_question, MAX(turn.changed_at) AS activity, COUNT(turn.id) AS turns '
                 'FROM research_runs root JOIN research_runs turn ON turn.conversation_id=root.id AND turn.owner_id=root.owner_id '
                 "WHERE root.owner_id=? AND root.mode='live' AND root.id=root.conversation_id AND root.deleted_at " + condition +
-                ' GROUP BY root.id, root.payload ORDER BY activity DESC, root.id DESC LIMIT ? OFFSET ?', (str(owner_id), limit, offset)
+                ' GROUP BY root.id, ' + question + ' ORDER BY activity DESC, root.id DESC LIMIT ? OFFSET ?', (str(owner_id), limit, offset)
             ).fetchall()
-        result = []
-        for row in rows:
-            root = RunRecord.model_validate_json(row['payload'])
-            result.append({'id': row['id'], 'user_question': root.run.user_question, 'updated_at': row['activity'],
-                           'turn_count': row['turns'], 'deleted': deleted})
-        return result
+        return [{'id': row['id'], 'user_question': row['user_question'], 'updated_at': row['activity'],
+                 'turn_count': row['turns'], 'deleted': deleted} for row in rows]
 
     def turns(self, conversation_id: UUID, owner_id: UUID) -> list[RunRecord]:
         with self.database.transaction() as tx:
@@ -41,7 +41,8 @@ class ConversationRepository:
                 raise RunNotFound
             rows = tx.run("SELECT payload FROM research_runs WHERE conversation_id=? AND owner_id=? AND mode='live' AND deleted_at IS NULL",
                           (str(conversation_id), str(owner_id))).fetchall()
-        return sorted((RunRecord.model_validate_json(row['payload']) for row in rows), key=lambda r: (r.run.created_at, str(r.run.id)))
+        records = [attach(self.database, RunRecord.model_validate_json(row['payload'])) for row in rows]
+        return sorted(records, key=lambda r: (r.run.created_at, str(r.run.id)))
 
     def search(self, owner_id: UUID, question: str, offset: int = 0, limit: int = 30) -> list[dict]:
         pattern = '%' + question.lower().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
@@ -64,12 +65,14 @@ class ConversationRepository:
         return results
 
     def add_turn(self, conversation_id: UUID, owner_id: UUID, question: str, *, force_research: bool = False,
-                 source_mode: str = 'web', budget=None,
+                 source_mode: str = 'web', budget=None, request=None,
                  depth: str = 'custom', review_plan: bool = False) -> RunRecord:
-        if source_mode not in {'web', 'kb', 'hybrid', 'library'}:
-            raise InvalidTransition('未知的检索范围')
-        source_mode = 'kb' if source_mode == 'library' else source_mode
+        source_mode = validate_mode(self.database.settings, source_mode)
+        run_id = uuid4()
         with self.database.transaction(write=True) as tx:
+            prior = RunRepository.replay(tx, owner_id, run_id, request)
+            if prior:
+                return attach(self.database, prior)
             admit(tx,owner_id,self.database.settings.queue_capacity)
             root = tx.run("SELECT id FROM research_runs WHERE id=? AND conversation_id=id AND owner_id=? AND mode='live' AND deleted_at IS NULL" + tx.row_lock,
                           (str(conversation_id), str(owner_id))).fetchone()
@@ -81,7 +84,7 @@ class ConversationRepository:
             if any(r.run.status in ACTIVE for r in turns):
                 raise InvalidTransition('请等待当前回答结束，或先取消尚未完成的任务')
             moment = now()
-            run = ResearchRun(id=uuid4(), owner_id=owner_id, user_question=question,
+            run = ResearchRun(id=run_id, owner_id=owner_id, user_question=question,
                               budget=budget or self.database.settings.default_budget, status=RunStatus.QUEUED,
                               created_at=moment, updated_at=moment)
             record = RunRecord(run=run, conversation_id=conversation_id, parent_run_id=turns[-1].run.id,

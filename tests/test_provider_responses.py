@@ -126,6 +126,25 @@ class ExecutionTests(unittest.TestCase):
         self.ctx = Execution(settings, self.application.runs, self.application.memory, None, None,
                              settings.workspace_owner, run.id, lease)
 
+    def test_workspace_quota_and_model_prices(self):
+        from decimal import Decimal
+        from deep_research.services.execution import StopResearch
+        from deep_research.settings import Price
+        self.ctx.settings.monthly_token_limits[self.ctx.owner_id] = 1
+        with self.assertRaises(StopResearch):
+            self.call_with_responses([response()])
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.ctx.read().model_calls)
+        self.ctx.settings.monthly_token_limits[self.ctx.owner_id] = 1000000
+        self.ctx.settings.prices["test"] = Price(input=2, output=4)
+        self.call_with_responses([response()])
+        record = self.ctx.read()
+        self.assertEqual(record.charged_model_usd, Decimal("0.00008"))
+        call = record.model_calls[0]
+        self.ctx.settle(None, call.reserved_tokens, (20, 10), call_id=call.id)
+        with self.application.database.transaction() as tx:
+            self.assertEqual(tx.run("SELECT tokens FROM research_monthly_usage").fetchone()["tokens"], 30)
+
     def call_with_responses(self, bodies):
         self.calls = 0
         def handler(request):
@@ -183,6 +202,9 @@ class OnlineWorkflowTests(unittest.TestCase):
                     report = client.get(f'/api/runs/{run_id}/report')
                     self.assertEqual(report.status_code, 200)
                     self.assertGreater(len(report.json()['citations']), 0)
+                    self.assertEqual(report.json()['versions'][0]['cycle'], 1)
+                    self.assertEqual(client.get(f'/api/runs/{run_id}/versions/1').text, report.json()['markdown'])
+                    self.assertTrue(client.get(f'/api/runs/{run_id}/report.docx').content.startswith(b'PK'))
                     self.assertEqual(client.get(f'/api/runs/{run_id}/report.md').status_code, 200)
                     events = client.get(f'/api/runs/{run_id}/events')
                     self.assertEqual(events.status_code, 200)

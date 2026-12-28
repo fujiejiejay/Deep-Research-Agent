@@ -70,7 +70,7 @@ def _synthesize(ctx: Execution) -> None:
                 ctx.notice('grounding', '综合分析未通过支持关系检查，保留已核验事实')
                 synthesis.points = []
     except (ProviderError, StopResearch) as error:
-        ctx.change(lambda r: setattr(r, 'issue', str(error)), 'report', message='综合分析未完成，保留已核验事实')
+        ctx.change(lambda r, message=str(error): setattr(r, 'issue', message), 'report', message='综合分析未完成，保留已核验事实')
         return
 
     conclusions = {}
@@ -174,7 +174,7 @@ def _compose(ctx: Execution, report):
 def _ground_narrative(ctx: Execution, report):
     """Independent semantic gate over the composed prose before publishing."""
     if not report.narrative:
-        return report
+        return report.model_copy(update={"verification": "facts_only"})
     materials, _ = _narrative_materials(ctx.read())
     blocks = list(report.narrative.summary)
     blocks += [block for section in report.narrative.sections for block in section.blocks]
@@ -183,11 +183,12 @@ def _ground_narrative(ctx: Execution, report):
     try:
         check = check_grounding(ctx, prose, materials)
     except (ProviderError, StopResearch):
-        return report
+        ctx.notice("grounding", "复核不可用，仅展示已核验事实")
+        return report.model_copy(update={"narrative": None, "verification": "unavailable"})
     if not check.supported:
         ctx.notice('grounding', '报告正文未通过独立复核，保留已核验结论清单')
-        return report.model_copy(update={'narrative': None})
-    return report
+        return report.model_copy(update={'narrative': None, 'verification': 'rejected'})
+    return report.model_copy(update={'verification': 'verified'})
 
 
 def write_report(state: GraphState, runtime: Runtime[Execution]) -> dict:

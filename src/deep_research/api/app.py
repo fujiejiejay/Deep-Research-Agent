@@ -3,7 +3,9 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+from .dependencies import owner
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -45,12 +47,56 @@ async def wrong_status(request: Request, error: InvalidTransition):
 
 
 @app.get("/health")
-def health(request: Request):
+def health(request: Request, workspace=Depends(owner)):
     application = request.app.state.application
     return {"status": "ok", "mode": application.settings.mode,
             'storage': 'postgresql+pgvector' if application.database.postgres else 'sqlite',
             'local_embeddings': application.settings.local_embeddings_enabled,
-            'worker': readiness(application.database, application.settings.workspace_owner)}
+            'worker': readiness(application.database, workspace)}
+
+
+@app.get("/health/live")
+def live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def ready(request: Request):
+    application = request.app.state.application
+    try:
+        ok = all(readiness(application.database, w)["ready"] for w in application.settings.workspaces)
+    except Exception:
+        ok = False
+    return JSONResponse({"ready": ok}, status_code=200 if ok else 503)
+
+
+@app.get("/api/audit")
+def audit(request: Request, workspace=Depends(owner)):
+    if request.state.role != "admin":
+        raise HTTPException(403, "需要管理员权限")
+    with request.app.state.application.database.transaction() as tx:
+        return [dict(row) for row in tx.run(
+            "SELECT actor,action,resource,created_at FROM research_audit WHERE owner_id=? "
+            "ORDER BY created_at DESC LIMIT 100", (str(workspace),)).fetchall()]
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics(request: Request, workspace=Depends(owner)):
+    if request.state.role != "admin":
+        raise HTTPException(403, "需要管理员权限")
+    database = request.app.state.application.database
+    state = readiness(database, workspace)
+    lines = [f"research_{k} {int(state[k])}" for k in ("queued", "delayed", "ready", "capacity")]
+    lines.append(f"research_workers {state['count']}")
+    with database.transaction() as tx:
+        from ..persistence.runs import now
+        monthly = tx.run("SELECT tokens FROM research_monthly_usage WHERE owner_id=? AND period=?",
+                         (str(workspace), now().strftime("%Y-%m"))).fetchone()
+        lines.append("research_monthly_tokens " + str(monthly["tokens"] if monthly else 0))
+        for row in tx.run("SELECT status, COUNT(*) AS n FROM research_runs WHERE owner_id=? "
+                          "AND deleted_at IS NULL GROUP BY status", (str(workspace),)).fetchall():
+            lines.append('research_runs{status="%s"} %s' % (row['status'], row['n']))
+    return "\n".join(lines) + "\n"
 
 
 # Register the frontend last so it cannot shadow the API and health routes.

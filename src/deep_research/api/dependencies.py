@@ -13,11 +13,35 @@ def application(request: Request) -> Application:
 
 def owner(request: Request, authorization: str | None = Header(default=None)):
     settings = application(request).settings
-    expected = settings.api_token
-    # 配置工作区令牌后，用 Bearer 请求头进行校验。
-    if expected is not None:
-        supplied = authorization or ""
-        wanted = "Bearer " + expected.get_secret_value()
-        if not compare_digest(supplied.encode(), wanted.encode()):
-            raise HTTPException(status_code=401, detail="请输入有效的访问令牌")
-    return settings.workspace_owner
+    identity = None
+    supplied = (authorization or "").encode()
+    for member in settings.members:
+        if compare_digest(supplied, ("Bearer " + member.token.get_secret_value()).encode()):
+            identity = member.workspace, member.name, member.role
+    if not settings.members and (settings.api_token is None or compare_digest(
+            supplied, ("Bearer " + settings.api_token.get_secret_value()).encode())):
+        identity = settings.workspace_owner, "local", "admin"
+    if identity is None:
+        raise HTTPException(401, "请输入有效的访问令牌")
+    workspace, actor, role = identity
+    request.state.role = role
+    request.state.actor = actor
+    if request.method not in {"GET", "HEAD"}:
+        if role == "viewer":
+            raise HTTPException(403, "当前成员只有读取权限")
+        from uuid import uuid4
+        from ..persistence.runs import now
+        with application(request).database.transaction(write=True) as tx:
+            tx.run("INSERT INTO research_audit(id,owner_id,actor,action,resource,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (str(uuid4()), str(workspace), actor, request.method,
+                                            request.url.path[:350], now().isoformat()))
+    return workspace
+
+
+def request_identity(key, body, conversation=None):
+    if key is None:
+        return None
+    import hashlib
+    import json
+    canonical = json.dumps([str(conversation), body.model_dump(mode="json")], sort_keys=True)
+    return key, hashlib.sha256(canonical.encode()).hexdigest()

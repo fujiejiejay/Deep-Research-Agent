@@ -1,13 +1,13 @@
-"""取得可供引用的正文，保存带内容哈希的来源快照。"""
+"""取得可供引用的正文（单独存表），保存带内容哈希的来源快照。"""
 
 from hashlib import sha256
 from urllib.parse import urlsplit
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from langgraph.runtime import Runtime
 
 from .....domain.evidence import SourceKind, SourceSnapshot
-from .....services.sources import document_identity, normalized_query
+from .....services.sources import document_identity, normalized_query, source_snapshot_id
 from .....persistence.runs import now, replace
 from .....services.execution import Execution
 from ..state import ResearchState
@@ -16,20 +16,28 @@ from ..state import ResearchState
 def read_sources(state: ResearchState, runtime: Runtime[Execution]) -> dict:
     ctx = runtime.context
     attempt_id = UUID(state["attempt_id"])
-    note = ctx.read().notebooks[attempt_id]
-    bodies = [hit for hit in note.hits if hit.text.strip()]
-    missing = [hit for hit in note.hits if not hit.text.strip()]
+    record = ctx.read()
+    note = record.notebooks[attempt_id]
+    bodies, missing = [], []
+    for hit in note.hits:
+        text = hit.text
+        if hit.snapshot_id is not None:
+            text = record.texts.get(hit.snapshot_id, '') or hit.text
+        if text.strip():
+            bodies.append((hit, text))
+        else:
+            missing.append(hit)
     if missing:
-        bodies.extend(ctx.extract(attempt_id, missing))
+        bodies.extend((page, page.text) for page in ctx.extract(attempt_id, missing))
 
     snapshots = {}
-    for hit in bodies:
-        text = hit.text.strip()
+    for hit, raw in bodies:
+        text = raw.strip()
         if not text:
             continue
         digest = sha256(text.encode()).hexdigest()
         # 同 URL 同正文在一次调研中复用同一个快照。
-        snapshot_id = uuid5(ctx.run_id, f"{hit.url}|{digest}")
+        snapshot_id = source_snapshot_id(ctx.run_id, hit.url, text)
         identity = document_identity(hit.url, hit.title)
         host = urlsplit(hit.url).hostname or ''
         primary = any(host == domain or host.endswith('.' + domain)

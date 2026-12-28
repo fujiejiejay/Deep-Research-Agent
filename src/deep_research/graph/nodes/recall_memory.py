@@ -19,6 +19,12 @@ def recall_memory(state: GraphState, runtime: Runtime[Execution]) -> dict:
         if not scope.regions and preferences.preferred_regions:
             scope = replace(scope, regions=preferences.preferred_regions)
         brief = replace(brief, scope=scope, report_language=brief.report_language or preferences.report_language)
+    if record.source_mode in {"kb", "library"}:
+        def clear(current):
+            current.recall = []
+            current.run = replace(current.run, brief=brief)
+        ctx.change(clear, "memory", message="仅知识库模式不召回联网线索", count=0)
+        return {}
     try:
         embedding = ctx.embedding(brief.question)
     except (ProviderError, StopResearch):
@@ -27,6 +33,10 @@ def recall_memory(state: GraphState, runtime: Runtime[Execution]) -> dict:
     remembered = ctx.memory.search(ctx.owner_id, brief.question, embedding)
     leads = []
     for item in remembered:
+        if item.snapshot.url.host == 'kb.local' or item.snapshot.kind.value == 'user_provided':
+            continue
+        if item.memory.review_after and item.memory.review_after <= now():
+            continue
         if brief.scope.regions and item.memory.scope.regions and not set(brief.scope.regions).intersection(item.memory.scope.regions):
             continue
         expired = item.memory.review_after is not None and item.memory.review_after <= now()

@@ -4,10 +4,22 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .domain.run import ResearchBudget
+
+
+class Member(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    workspace: UUID
+    role: Literal["admin", "researcher", "viewer"]
+    token: SecretStr = Field(min_length=24)
+
+
+class Price(BaseModel):
+    input: float = Field(ge=0, allow_inf_nan=False)
+    output: float = Field(ge=0, allow_inf_nan=False)
 
 
 class Settings(BaseSettings):
@@ -22,6 +34,46 @@ class Settings(BaseSettings):
     local_embeddings_enabled: bool = False
     local_embeddings_model: str = 'BAAI/bge-small-zh-v1.5'
     api_token: SecretStr | None = None
+    members: list[Member] = Field(default_factory=list, repr=False)
+    production: bool = False
+    fallback_model: str | None = None
+    fallback_base_url: str | None = None
+    fallback_api_key: SecretStr | None = None
+    circuit_threshold: int = Field(default=3, ge=1)
+    circuit_seconds: float = Field(default=30, gt=0)
+    allow_hybrid: bool = True
+    private_model_hosts: list[str] = Field(default_factory=list)
+    trace_endpoint: str | None = None
+    prices: dict[str, Price] = Field(default_factory=dict)
+    monthly_token_limits: dict[UUID, int] = Field(default_factory=dict)
+    run_token_limit: int | None = Field(default=None, gt=0)
+    knowledge_backend: Literal["chroma", "sql"] = "chroma"
+    reranker_model: str | None = None
+
+    @model_validator(mode="after")
+    def validate_members(self):
+        if bool(self.fallback_api_key) != bool(self.fallback_base_url) or (
+                self.fallback_base_url and not self.fallback_model):
+            raise ValueError("Configure fallback model, endpoint and credential together")
+        if any(n < 0 for n in self.monthly_token_limits.values()):
+            raise ValueError("Monthly token budgets must be nonnegative")
+        credentials = [m.token.get_secret_value() for m in self.members]
+        if self.api_token is not None:
+            if self.members:
+                raise ValueError("Choose members or a single API token")
+            credentials.append(self.api_token.get_secret_value())
+        if self.production and (not credentials or any(len(v) < 24 for v in credentials)):
+            raise ValueError("Production requires configured access tokens of at least 24 characters")
+        if len(credentials) != len(set(credentials)) or any(not v.strip() for v in credentials):
+            raise ValueError("Duplicate or empty access token")
+        if len({(m.workspace, m.name) for m in self.members}) != len(self.members):
+            raise ValueError("Member names must be unique within each workspace")
+        return self
+
+    @property
+    def workspaces(self):
+        return tuple(dict.fromkeys(m.workspace for m in self.members)) or (self.workspace_owner,)
+
     workspace_owner: UUID = UUID("09cb67d9-a7cc-42b8-b181-bfd8bc916460")
 
     model_api_key: SecretStr | None = None

@@ -79,7 +79,7 @@ class Execution:
         try: yield
         finally: self._attempt_scope.attempt_id = previous
 
-    def change(self, apply, kind: str | None = None, *, allow_terminal_attempt: bool = False, **payload) -> RunRecord:
+    def change(self, apply, kind: str | None = None, *, allow_terminal_attempt: bool = False, commit_effect=None, **payload) -> RunRecord:
         event = (kind, payload) if kind else None
         bound = getattr(self._attempt_scope, 'attempt_id', None)
         def guarded(record):
@@ -88,7 +88,7 @@ class Execution:
                 if attempt is None or attempt.status.value != 'running':
                     raise AttemptSuperseded('旧的子任务尝试已结束或被接管，拒绝继续写入')
             apply(record)
-        return self.runs.change(self.run_id, self.owner_id, guarded, lease=self.lease, event=event)
+        return self.runs.change(self.run_id, self.owner_id, guarded, lease=self.lease, event=event, commit_effect=commit_effect)
 
     def notice(self, kind: str, message: str, **payload) -> None:
         self.change(lambda record: None, kind, message=message, **payload)
@@ -107,7 +107,15 @@ class Execution:
                 raise StopResearch("调研 Token 预算已用完")
             if record.charged_searches + searches > budget.max_search_calls:
                 raise StopResearch("调研检索预算已用完")
-            cost = self._cost(tokens, 0, upper=True)
+            if self.settings.run_token_limit and record.charged_tokens + tokens > self.settings.run_token_limit:
+                raise StopResearch("服务器单次调研 Token 上限已用完")
+            if call is not None:
+                price = self.settings.prices.get(call.model)
+                if price:
+                    call.prices = (price.input, price.output)
+                elif self.settings.input_price_per_million is not None and self.settings.output_price_per_million is not None:
+                    call.prices = (self.settings.input_price_per_million, self.settings.output_price_per_million)
+            cost = self._cost(tokens, 0, upper=True, prices=call.prices if call else None)
             ceiling = budget.max_model_cost_usd
             if ceiling is not None:
                 if cost is None and tokens:
@@ -122,13 +130,55 @@ class Execution:
             record.active_reserved_tokens += tokens
             record.charged_searches += searches
             record.charged_model_usd += cost or 0
-            record.cost_configured = self._cost(0, 0) is not None
+            if tokens:
+                record.cost_configured = cost is not None
             if call is not None:
                 if len(record.model_calls)>=budget.max_model_calls:
                     raise StopResearch('调研模型请求次数预算已用完，请调整请求额度后再续跑')
                 record.scheduler.model_wait_seconds+=call.wait_seconds
                 record.model_calls.append(call)
-        self.change(reserve)
+
+        def debit(tx, record):
+            month = call.started_at.strftime("%Y-%m")
+            owner = str(self.owner_id)
+            tx.run("INSERT INTO research_monthly_usage(owner_id,period) VALUES(?,?) "
+                   "ON CONFLICT(owner_id,period) DO NOTHING", (owner, month))
+            row = tx.run("SELECT tokens FROM research_monthly_usage WHERE owner_id=? AND period=?" + tx.row_lock,
+                         (owner, month)).fetchone()
+            maximum = self.settings.monthly_token_limits.get(self.owner_id)
+            if maximum is not None and row["tokens"] + tokens > maximum:
+                raise StopResearch("工作区本月剩余 Token 不足以预留本次调用")
+            tx.run("UPDATE research_monthly_usage SET tokens=tokens+? WHERE owner_id=? AND period=?",
+                   (tokens, owner, month))
+        self.change(reserve, commit_effect=debit if call is not None else None)
+
+    def check_wait(self, attempt_id: UUID) -> None:
+        """只读检查取消、时限、预算和尝试有效性；等待共享检索时轮询使用，不写运行记录。"""
+        record = self.read()
+        budget = record.run.budget
+        if record.cancel_requested:
+            raise StopResearch("调研已取消")
+        if budget.max_elapsed_seconds is not None and elapsed(record) >= budget.max_elapsed_seconds:
+            raise StopResearch("调研时间预算已用完")
+        if budget.max_model_tokens is not None and record.charged_tokens > budget.max_model_tokens:
+            raise StopResearch("调研 Token 预算已用完")
+        if record.charged_searches > budget.max_search_calls:
+            raise StopResearch("调研检索预算已用完")
+        ceiling = budget.max_model_cost_usd
+        if ceiling is not None and record.charged_model_usd > ceiling:
+            raise StopResearch("调研费用预算已用完")
+        attempt = record.attempts[attempt_id]
+        if attempt.status.value != 'running':
+            raise AttemptSuperseded('该子任务尝试已结束，不能继续提交请求')
+        if record.task_dispositions.get(attempt.task_id) in {'stopped', 'removed', 'expanded'}:
+            raise StopResearch('子任务已停止或由新任务接替')
+        task_budget = record.tasks[attempt.task_id].budget
+        if attempt.started_at and attempt_elapsed(attempt) >= task_budget.max_elapsed_seconds:
+            raise StopResearch("子任务时间预算已用完")
+        reserved = record.attempt_token_reservations.get(attempt_id, 0)
+        if ((task_budget.max_model_tokens is not None and reserved > task_budget.max_model_tokens)
+                or attempt.usage.search_calls > task_budget.max_search_calls):
+            raise StopResearch("子任务工具预算已用完")
 
     def _reserve_attempt(self, record: RunRecord, attempt_id: UUID, tokens: int, searches: int):
         attempt = record.attempts[attempt_id]
@@ -148,9 +198,11 @@ class Execution:
             attempt, usage=replace(attempt.usage, search_calls=attempt.usage.search_calls + searches)
         )
 
-    def _cost(self, inputs: int, outputs: int, *, upper: bool = False) -> Decimal | None:
+    def _cost(self, inputs: int, outputs: int, *, upper: bool = False, prices=None) -> Decimal | None:
         input_price = self.settings.input_price_per_million
         output_price = self.settings.output_price_per_million
+        if prices is not None:
+            input_price, output_price = prices
         if input_price is None or output_price is None:
             return None
         if upper:
@@ -160,7 +212,9 @@ class Execution:
     def settle(self, attempt_id: UUID | None, reserved: int, usage: tuple[int, int] | None,
                *, call_id: UUID | None = None, status: str = 'succeeded', error: str | None = None,
                http_seconds: float = 0, validation_seconds: float = 0) -> None:
+        adjustment = None
         def book(record: RunRecord):
+            nonlocal adjustment
             if call_id is not None:
                 call = next(c for c in record.model_calls if c.id == call_id)
                 if call.status != 'in_flight':
@@ -181,8 +235,11 @@ class Execution:
             record.confirmed_input_tokens += inputs
             record.confirmed_output_tokens += outputs
             difference = inputs + outputs - reserved
-            actual_cost = self._cost(inputs, outputs)
-            estimated = self._cost(reserved, 0, upper=True)
+            if call_id is not None:
+                adjustment = (difference, str(self.owner_id), call.started_at.strftime("%Y-%m"))
+            prices = call.prices if call_id is not None else None
+            actual_cost = self._cost(inputs, outputs, prices=prices)
+            estimated = self._cost(reserved, 0, upper=True, prices=prices)
             record.charged_tokens += difference
             record.charged_model_usd += (actual_cost or 0) - (estimated or 0)
             if attempt_id is not None:
@@ -196,17 +253,28 @@ class Execution:
                     model_cost_usd=(attempt.usage.model_cost_usd or 0) + actual_cost if actual_cost is not None else None,
                 )
                 record.attempts[attempt_id] = replace(attempt, usage=counted)
-        self.change(book, allow_terminal_attempt=True)
+
+        def reconcile(tx, record):
+            if adjustment:
+                tx.run("UPDATE research_monthly_usage SET tokens=tokens+? WHERE owner_id=? AND period=?", adjustment)
+        self.change(book, allow_terminal_attempt=True, commit_effect=reconcile if call_id else None)
 
     def ask(self, purpose: str, instruction: str, data: dict, response_type: type[BaseModel],
             attempt_id: UUID | None = None):
         route = getattr(type(self.provider), "for_purpose", None)
         provider = route(self.provider, purpose) if route else self.provider
-        slot=getattr(type(provider),'model_slot',None)
-        waiting=time.monotonic()
+        from .gateway import invoke
+        from .telemetry import span
+
+        def call(target):
+            slot = getattr(type(target), "model_slot", None)
+            waiting = time.monotonic()
+            with span("llm." + purpose, run_id=str(self.run_id), attempt_id=str(attempt_id or "")):
+                with slot(target, lambda: self.check_model_wait(attempt_id)) if slot else nullcontext():
+                    return self._ask(purpose, instruction, data, response_type, attempt_id, waiting, target)
+
         try:
-            with slot(provider,lambda:self.check_model_wait(attempt_id)) if slot else nullcontext():
-                return self._ask(purpose,instruction,data,response_type,attempt_id,waiting,provider)
+            return invoke(provider, call)
         except ProviderError as error:
             if self.defer_rate_limits and error.status_code==429 and self._model_failure is None:
                 self.pause_model(error)
@@ -236,6 +304,8 @@ class Execution:
             # Explicit finite budgets still bound requests; None bypasses token caps.
             record = self.read()
             prompt_reservation = len(prompt) + 128
+            if self.settings.run_token_limit:
+                max_output = min(max_output, self.settings.run_token_limit - record.charged_tokens - prompt_reservation)
             if record.run.budget.max_model_tokens is not None:
                 max_output = min(max_output, record.run.budget.max_model_tokens
                                  - record.charged_tokens - prompt_reservation)
@@ -266,7 +336,7 @@ class Execution:
                 self.settle(attempt_id, reserved, error.usage, call_id=call.id, status='failed', error=str(error),http_seconds=time.monotonic()-sent)
                 if error.status_code in {401, 402, 403}:
                     self._model_failure = error
-                    self.change(lambda r: setattr(r, 'issue', str(error)), 'provider_error', message=str(error))
+                    self.change(lambda r, message=str(error): setattr(r, 'issue', message), 'provider_error', message=str(error))
                 if error.status_code==429 and (self.defer_rate_limits or rate_failures>=2 or (error.retry_after or 0)>30):
                     self.pause_model(error)
                     raise
@@ -326,7 +396,7 @@ class Execution:
         if mode in {'kb', 'library', 'hybrid'}:
             from .knowledge import KnowledgeError, knowledge_for
             try:
-                knowledge_hits = knowledge_for(self.settings).search(record.run.owner_id, query)
+                knowledge_hits = knowledge_for(self.settings, self.runs.database).search(record.run.owner_id, query)
             except KnowledgeError as error:
                 raise ProviderError(str(error)) from error
         web_hits = self.retrieval.search(self, attempt_id, query) if mode in {'web', 'hybrid'} else []

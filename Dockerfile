@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml .
 COPY src src
-RUN pip install --no-cache-dir . \
+ARG LOCAL_EMBEDDINGS=false
+RUN if [ "$LOCAL_EMBEDDINGS" = "true" ]; then pip install --no-cache-dir '.[telemetry,local-embeddings]'; else pip install --no-cache-dir '.[telemetry]'; fi \
     && useradd --create-home --uid 10001 research \
     && mkdir /research-data \
     && chown research:research /research-data

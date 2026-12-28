@@ -59,9 +59,13 @@ class LiveProvider:
 
 
     def close(self):
+        if getattr(self, "fallback", None):
+            self.fallback.close()
         self.client.close()
 
     def attach_database(self, database):
+        if getattr(self, "fallback", None):
+            self.fallback.attach_database(database)
         from ..persistence.provider_limits import ProviderLimits
         self.model_gate.backend=ProviderLimits(database,self.settings,self.model_gate.interval)
 

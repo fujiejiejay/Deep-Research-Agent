@@ -61,6 +61,10 @@ class Database:
         names.append('007_library_structure.sql')
         names.append('008_scheduler.sql')
         names.append('009_drop_library.sql')
+        names.extend(['010_source_texts.sql', '011_requests.sql', '012_documents.sql'])
+        if self.postgres:
+            names.append('013_pg_documents.sql')
+        names.extend(["014_reports.sql", "015_usage.sql"])
         with self.transaction(write=True) as tx:
             if self.postgres:
                 # API and worker can start at the same time. Serialize the DDL.
@@ -87,6 +91,38 @@ class Database:
                         for evidence_id in evidence_ids:
                             tx.run('UPDATE research_memory SET run_id=?, conversation_id=? WHERE owner_id=? AND evidence_id=? AND run_id IS NULL',
                                    (row['id'], row['conversation_id'] or row['id'], 'live:' + row['owner_id'], evidence_id))
+                if name == '011_requests.sql':
+                    # 把旧 payload 里的正文搬进独立表，与本迁移同一事务提交。
+                    migrate_payload_texts(tx)
+
+
+def migrate_payload_texts(tx) -> None:
+    """把旧 payload 的 texts 移到 research_source_texts 并只移除这一个键；重复执行无副作用。"""
+    cursor = ""
+    while True:
+        rows = tx.run("SELECT id, payload FROM research_runs WHERE id>? ORDER BY id LIMIT 32",
+                      (cursor,)).fetchall()
+        if not rows:
+            return
+        for row in rows:
+            cursor = row["id"]
+            data = json.loads(row["payload"])
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid run payload {cursor}")
+            if "texts" not in data:
+                continue
+            texts = data.pop("texts")
+            if not isinstance(texts, dict) or not all(isinstance(v, str) for v in texts.values()):
+                raise ValueError(f"Invalid source text in run {cursor}. Migration rolled back.")
+            for key, value in texts.items():
+                tx.run("INSERT INTO research_source_texts(run_id,snapshot_id,text) VALUES(?,?,?) "
+                       "ON CONFLICT(run_id,snapshot_id) DO NOTHING", (cursor, key, value))
+                saved = tx.run("SELECT text FROM research_source_texts WHERE run_id=? AND snapshot_id=?",
+                               (cursor, key)).fetchone()
+                if not saved or saved["text"] != value:
+                    raise ValueError(f"Conflicting source text in run {cursor}")
+            tx.run("UPDATE research_runs SET payload=? WHERE id=?",
+                   (json.dumps(data, ensure_ascii=False, separators=(",", ":")), cursor))
 
 
 class Transaction:

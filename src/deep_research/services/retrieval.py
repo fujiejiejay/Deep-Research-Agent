@@ -42,7 +42,8 @@ class SharedRetrieval:
     @staticmethod
     def wait(ctx: Execution, attempt_id: UUID, future: Future[T]) -> T:
         while True:
-            ctx.admit(attempt_id)
+            # 等待期间只做只读检查，不写运行记录；真正发请求时才 admit 扣减预算。
+            ctx.check_wait(attempt_id)
             try: return future.result(timeout=1)
             except TimeoutError:
                 if future.done(): return future.result()  # A provider TimeoutError is an actual failure.
@@ -81,8 +82,11 @@ class SharedRetrieval:
     def extract(self, ctx: Execution, attempt_id: UUID, hits: list[SearchHit]) -> list[SearchHit]:
         ctx.admit(attempt_id)
         current = ctx.read()
-        persisted = {urldefrag(str(source.url))[0]:SearchHit.from_snapshot(source,current.texts[source.id])
-                     for source in current.snapshots.values() if current.texts.get(source.id,'').strip()}
+        wanted = {urldefrag(hit.url)[0] for hit in hits}
+        stored = current.texts
+        persisted = {urldefrag(str(source.url))[0]:SearchHit.from_snapshot(source,stored[str(source.id)])
+                     for source in current.snapshots.values() if urldefrag(str(source.url))[0] in wanted
+                     and stored.get(str(source.id),'').strip()}
         pending, owned, reused = {}, [], False
         for hit in hits:
             url = urldefrag(hit.url)[0]

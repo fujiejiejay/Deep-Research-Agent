@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import csv
 import json
 import re
@@ -273,10 +274,10 @@ def citation_validity(markdown: str) -> float:
     body, marker, refs = markdown.partition("## 引用与原文")
     if not marker:
         body, marker, refs = markdown.partition("## References")
-    labels = set(re.findall(r"E(\d+)", body))
+    labels = set(re.findall(r"\bE(\d+)\b", body))
     defined = set(re.findall(r"^- \*\*E(\d+)\*\*", refs, re.M))
     valid = len(labels & defined)
-    return round(valid / len(labels) * 100, 1) if labels else 100.0
+    return round(valid / len(labels) * 100, 1) if labels else 0.0
 
 
 def structure_completeness(markdown: str) -> float:
@@ -398,8 +399,10 @@ def evaluate_run(question: GoldenQuestion, run_id: str, markdown: str,
 
 def _call(base: str, path: str, method: str = "GET", body: dict | None = None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(base + path, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if os.getenv("EVAL_API_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["EVAL_API_TOKEN"]
+    request = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, json.load(response)
@@ -412,6 +415,10 @@ def evaluate_payload(question: GoldenQuestion, detail: dict, report_payload: dic
     """Compute all objective metrics from a finished run payload."""
     markdown = report_payload.get("markdown") or ""
     citations = report_payload.get("citations") or {}
+    claims = list((report_payload.get("claims") or {}).values())
+    supported = [c for c in claims if c.get("verdict") == "supported"]
+    traced = sum(any(link.get("relation") == "supports" and link.get("evidence_id") in citations
+                     for link in claim.get("evidence", [])) for claim in supported)
     counts = Counter()
     for citation in citations.values():
         source = citation.get("source") if isinstance(citation, dict) else None
@@ -438,6 +445,8 @@ def evaluate_payload(question: GoldenQuestion, detail: dict, report_payload: dic
         "objective": {
             "citation_validity": citation_validity(markdown),
             "structure_completeness": structure_completeness(markdown),
+            "claim_citation_coverage": round(traced * 100 / len(supported), 1) if supported else 0.0,
+            "verification": (report_payload.get("report") or {}).get("verification"),
             "authority_ratio": round((counts["official"] + counts["media"]) / total_citations * 100, 1) if total_citations else None,
             "official": counts["official"],
             "media": counts["media"],
@@ -504,6 +513,8 @@ def summarize(rows: list[dict]) -> dict:
     ]
     return {
         "n": len(rows),
+        "judged": sum(row.get("recall") is not None and row.get("hallucination_rate") is not None
+                      and bool(row.get("quality")) for row in rows),
         "report_yield": average([row.get("report_yield") for row in rows]),
         "citation_validity": average([(row.get("objective") or {}).get("citation_validity") for row in rows]),
         "authority_ratio": average([(row.get("objective") or {}).get("authority_ratio") for row in rows]),
@@ -525,7 +536,7 @@ def gate(summary: dict) -> dict:
         "hallucination_rate": summary.get("hallucination_rate"),
         "quality_average": summary.get("quality_average"),
     }
-    passed = {}
+    passed = {"judge_coverage": bool(summary.get("n")) and summary.get("judged") == summary.get("n")}
     for key, threshold in THRESHOLDS.items():
         value = checks.get(key)
         if key == "hallucination_rate":

@@ -53,7 +53,7 @@ def extract_evidence(state: ResearchState, runtime: Runtime[Execution]) -> dict:
     read = {key for aid, notebook in record.notebooks.items()
             if record.attempts[aid].task_id == task_id for key in notebook.passages_read}
     query = task.question + ' ' + ' '.join(r.description for r in task.requirements)
-    passages = {key: select_passages(record.texts[key], query, read, str(key)) for key in read_ids}
+    passages = {key: select_passages(record.texts.get(key, ''), query, read, str(key)) for key in read_ids}
     sources = [{"id": str(key), "title": record.snapshots[key].title, "url": str(record.snapshots[key].url),
                 "published_on": str(record.snapshots[key].published_on or ''),
                 "text": '\n\n[下一段]\n\n'.join(p.text for p in rows),

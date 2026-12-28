@@ -6,15 +6,19 @@ from .database import Database
 
 def touch(database: Database, worker_id: str, lane: str = 'all') -> None:
     with database.transaction(write=True) as tx:
-        tx.run('INSERT INTO research_workers(id, owner_id, mode, last_seen,lane) VALUES(?,?,?,?,?) '
-               'ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,lane=excluded.lane',
-               (worker_id, str(database.settings.workspace_owner), database.settings.mode, time.time(),lane))
+        for index, workspace in enumerate(database.settings.workspaces):
+            key = worker_id if not index else f"{worker_id}:{index}"
+            tx.run("INSERT INTO research_workers(id,owner_id,mode,last_seen,lane) VALUES(?,?,?,?,?) "
+                   "ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,lane=excluded.lane,"
+                   "owner_id=excluded.owner_id", (key, str(workspace), database.settings.mode, time.time(), lane))
         tx.run('DELETE FROM research_workers WHERE last_seen<?', (time.time() - 86400,))
 
 
 def remove(database: Database, worker_id: str) -> None:
     with database.transaction(write=True) as tx:
-        tx.run('DELETE FROM research_workers WHERE id=?', (worker_id,))
+        for index, _ in enumerate(database.settings.workspaces):
+            key = worker_id if not index else f"{worker_id}:{index}"
+            tx.run('DELETE FROM research_workers WHERE id=?', (key,))
 
 
 def readiness(database: Database, owner_id: UUID) -> dict:

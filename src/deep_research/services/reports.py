@@ -150,6 +150,10 @@ def _method_lines(record: RunRecord, report: ResearchReport) -> list[str]:
 
 def render_markdown(record: RunRecord, report: ResearchReport) -> str:
     lines = [f"# {_text(report.title)}", "", f"**覆盖状态** {'完整' if report.coverage == ReportCoverage.COMPLETE else '部分完成'}", ""]
+    quality = {"verified": "正文已复核", "rejected": "正文未通过复核，仅保留已核验结论",
+               "unavailable": "正文复核不可用，仅保留已核验结论", "facts_only": "仅展示已核验结论"}
+    if report.verification in quality:
+        lines.extend(["**复核状态** " + quality[report.verification], ""])
     # 同一个证据在所有章节里共用一个引用编号。
     displayed = {}
     assumptions = [f"- {_text(item)}" for item in record.run.brief.assumptions] if record.run.brief else []

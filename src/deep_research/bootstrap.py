@@ -29,5 +29,20 @@ def provider_for(settings: Settings):
     # The API process never needs provider credentials to serve stored reports.
     if any((settings.model_low, settings.model_medium, settings.model_high)):
         from .adapters.tiered import TieredProvider
-        return TieredProvider(settings)
-    return LiveProvider(settings)
+        provider = TieredProvider(settings)
+        targets = list(provider.tiers.values())
+    else:
+        provider = LiveProvider(settings)
+        targets = [provider]
+    from .services.gateway import Circuit
+    for target in targets:
+        target.circuit = Circuit(settings.circuit_threshold, settings.circuit_seconds)
+        if settings.fallback_model:
+            backup = settings.model_copy(update={
+                "model": settings.fallback_model,
+                "model_base_url": settings.fallback_base_url or settings.model_base_url,
+                "model_api_key": settings.fallback_api_key or settings.model_api_key,
+                "mcp_server_url": None,
+            })
+            target.fallback = LiveProvider(backup)
+    return provider

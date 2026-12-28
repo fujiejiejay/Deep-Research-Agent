@@ -12,9 +12,22 @@ def ready_tasks(record: RunRecord, excluded: set[UUID] | None = None) -> list[UU
         and record.task_dispositions.get(key,'active') == 'active'
         and record.retry_not_before.get(key,0) <= time.time()
         and all(execution_done(record,dep) for dep in record.tasks[key].depends_on)]
-    # Prefer a ready prerequisite that unlocks more queued tasks; stable order breaks ties.
-    rank = {key:index for index,key in enumerate(record.pending_tasks)}
-    return sorted(ready,key=lambda key:(-sum(key in record.tasks[other].depends_on for other in record.pending_tasks),rank[key]))
+    # Maximise the remaining chain length, then fan-out. Stable order breaks ties.
+    downstream = {key: [] for key in record.pending_tasks}
+    for child in record.pending_tasks:
+        for parent in record.tasks[child].depends_on:
+            if parent in downstream:
+                downstream[parent].append(child)
+    lengths = {}
+
+    def depth(key, visiting):
+        if key in visiting:
+            raise ValueError("Cyclic research dependencies")
+        if key not in lengths:
+            lengths[key] = 1 + max((depth(child, visiting | {key}) for child in downstream[key]), default=0)
+        return lengths[key]
+
+    return sorted(ready, key=lambda key: (-depth(key, set()), -len(downstream[key])))
 
 
 def run_has_budget(record: RunRecord) -> bool:

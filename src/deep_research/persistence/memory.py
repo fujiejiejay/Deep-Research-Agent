@@ -35,12 +35,13 @@ class MemoryRepository:
                 (str(preferences.owner_id), preferences.model_dump_json()),
             )
 
-    def archive(self, evidence: ArchivedEvidence, embedding: list[float] | None) -> None:
+    def archive(self, evidence: ArchivedEvidence, embedding: list[float] | None, *, transaction=None) -> None:
         document = " ".join(sorted(terms(" ".join((evidence.claim, evidence.quote, evidence.snapshot.title)))))
         values = (self._namespace(evidence.memory.owner_id), str(evidence.memory.evidence_id), document, evidence.model_dump_json(),
                   str(evidence.memory.run_id) if evidence.memory.run_id else None,
                   str(evidence.memory.conversation_id) if evidence.memory.conversation_id else None)
-        with self.database.transaction(write=True) as tx:
+        from contextlib import nullcontext
+        with (nullcontext(transaction) if transaction else self.database.transaction(write=True)) as tx:
             if evidence.memory.conversation_id:
                 # Same root lock order as deletion/forgetting prevents late re-archiving.
                 root = tx.run('SELECT deleted_at FROM research_runs WHERE id=? AND owner_id=?' + tx.row_lock,

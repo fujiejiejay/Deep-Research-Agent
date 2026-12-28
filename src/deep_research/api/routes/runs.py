@@ -21,7 +21,7 @@ from ...services.queueing import scheduling_summary
 from ...services.reports import report_has_results, research_diagnostics
 from ...services.control import ResearchOptions, resolve_budget, elapsed, pause_clock, tree, task_budget, PRESETS, TASK_LIMITS
 from ...services.plans import EditPlan, ApprovePlan, edit_plan, approve_plan, stop_task
-from ..dependencies import application, owner
+from ..dependencies import application, owner, request_identity
 
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -47,20 +47,21 @@ class ResumeRun(BaseModel):
 
 
 @router.get('/options')
-def research_options(app: App):
+def research_options(app: App, owner_id: Owner):
     return {'presets': {key: {'budget': resolve_budget(ResearchOptions(depth=key), app.settings.default_budget),
                               'tasks': TASK_LIMITS[key][0], 'rounds': TASK_LIMITS[key][1]} for key in PRESETS},
             'default_budget': app.settings.default_budget}
 
 
 @router.post("", status_code=202)
-def create_run(body: CreateRun, app: App, owner_id: Owner):
+def create_run(body: CreateRun, app: App, owner_id: Owner,
+               idempotency_key: str | None = Header(None, min_length=1, max_length=128, pattern=r"^[!-~]+$")):
     moment = now()
     run = ResearchRun(id=uuid4(), owner_id=owner_id, user_question=body.question,
                       budget=resolve_budget(body, app.settings.default_budget), status=RunStatus.QUEUED,
                       created_at=moment, updated_at=moment)
     return app.runs.create(run, request_kind="message",depth=body.depth, review_plan=body.review_plan,
-                           source_mode=body.source_mode).run
+                           source_mode=body.source_mode, request=request_identity(idempotency_key, body)).run
 
 
 @router.get("")
@@ -79,6 +80,9 @@ def get_run(run_id: UUID, app: App, owner_id: Owner):
         "assistant_answer": record.assistant_answer,
         "plan": record.plans[-1] if record.plans else None,
         "tasks": list(record.tasks.values()),
+        "progress_by_task": {str(task): [step for key, note in record.notebooks.items()
+                                         if key in record.attempts and record.attempts[key].task_id == task
+                                         for step in note.progress] for task in record.tasks},
         "attempts": list(record.attempts.values()),
         "report": record.report if record.report and record.report.published_at and report_has_results(record) else None,
         'diagnostics':research_diagnostics(record), 'provider_pause':record.provider_pause,
@@ -238,7 +242,7 @@ async def events(
     run_id: UUID, request: Request, app: App, owner_id: Owner,
     after: int = Query(default=0, ge=0), last_event_id: str | None = Header(default=None),
 ):
-    await run_in_threadpool(app.runs.get, run_id, owner_id)
+    await run_in_threadpool(app.runs.status, run_id, owner_id)
     try:
         cursor = max(after, int(last_event_id or 0))
     except ValueError as error:
@@ -256,10 +260,10 @@ async def events(
                 quiet_polls = 0
                 continue
             try:
-                record = await run_in_threadpool(app.runs.get, run_id, owner_id)
+                status = await run_in_threadpool(app.runs.status, run_id, owner_id)
             except RunNotFound:
                 return
-            if record.run.status in TERMINAL | {RunStatus.AWAITING_CLARIFICATION, RunStatus.AWAITING_PLAN}:
+            if status in TERMINAL | {RunStatus.AWAITING_CLARIFICATION, RunStatus.AWAITING_PLAN}:
                 # Drain a final commit that may have arrived after the preceding fetch.
                 final = await run_in_threadpool(app.runs.events, run_id, cursor)
                 for event in final:

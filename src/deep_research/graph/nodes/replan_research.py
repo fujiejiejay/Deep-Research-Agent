@@ -81,7 +81,7 @@ def replan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
         previous = [q for n in notes for q in n.queries]
         sources = list(dict.fromkeys(sid for n in notes for sid in n.snapshot_ids))
         read = {key for n in notes for key in n.passages_read}
-        unread = [sid for sid in sources if select_passages(record.texts[sid], task.question, read, str(sid), limit=1)]
+        unread = [sid for sid in sources if select_passages(record.texts.get(sid, ''), task.question, read, str(sid), limit=1)]
         if record.charged_searches >= budget.max_search_calls and not unread:
             continue  # A manual budget increase can resume this task; do not mark it stopped.
         try:

@@ -56,6 +56,7 @@ class ResearchReport(DomainModel):
     coverage: ReportCoverage
     sections: Annotated[tuple[ReportSection, ...], Field(min_length=1)]
     # 旧记录没有叙述正文时保持为空，继续按结论清单渲染。
+    verification: str = "legacy"
     narrative: ReportNarrative | None = None
     unanswered_required_questions: tuple[NonEmptyText, ...] = ()
     created_at: AwareDatetime

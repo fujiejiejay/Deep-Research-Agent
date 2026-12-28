@@ -4,7 +4,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from ...bootstrap import Application
 from ..dependencies import application, owner
@@ -36,7 +36,13 @@ def report(run_id: UUID, app: App, owner_id: Owner):
                 "evidence": evidence,
                 "source": record.snapshots[evidence.snapshot_id],
             }
-    return {"report": record.report, "claims": claims, "citations": citations, "markdown": record.markdown}
+    with app.database.transaction() as tx:
+        versions = tx.run("SELECT cycle,published_at,verification FROM research_publications "
+                          "WHERE run_id=? ORDER BY cycle DESC", (str(run_id),)).fetchall()
+    quality = {"claims": len(claims), "sources": len({str(c["source"].url) for c in citations.values()}),
+               "disputed": sum(c.verdict.value == "disputed" for c in claims.values()),
+               "unanswered": len(record.report.unanswered_required_questions)}
+    return {"versions": [dict(v) for v in versions], "quality": quality, "report": record.report, "claims": claims, "citations": citations, "markdown": record.markdown}
 
 
 @router.get("/{run_id}/report.md")
@@ -48,3 +54,38 @@ def download(run_id: UUID, app: App, owner_id: Owner):
     return PlainTextResponse(record.markdown or "", media_type="text/markdown", headers={
         "Content-Disposition": f'attachment; filename="research-{run_id}.md"',
     })
+
+
+@router.get("/{run_id}/versions/{cycle}")
+def version(run_id: UUID, cycle: int, app: App, owner_id: Owner):
+    with app.database.transaction() as tx:
+        row = tx.run("SELECT p.markdown FROM research_publications p JOIN research_runs r ON r.id=p.run_id "
+                     "WHERE r.owner_id=? AND r.id=? AND r.deleted_at IS NULL AND p.cycle=?",
+                     (str(owner_id), str(run_id), cycle)).fetchone()
+    if not row:
+        raise HTTPException(404, "版本不存在")
+    return PlainTextResponse(row["markdown"])
+
+
+@router.get("/{run_id}/report.docx")
+def word(run_id: UUID, app: App, owner_id: Owner):
+    import re
+    from io import BytesIO
+    from docx import Document
+    content = download(run_id, app, owner_id).body.decode("utf-8")
+    document = Document()
+    for line in content.splitlines():
+        line = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", line).replace("**", "")
+        if line.startswith("# "):
+            document.add_heading(line[2:], 0)
+        elif line.startswith("## "):
+            document.add_heading(line[3:], 1)
+        elif line.startswith("- "):
+            document.add_paragraph(line[2:], style="List Bullet")
+        elif line.strip():
+            document.add_paragraph(line)
+    stream = BytesIO()
+    document.save(stream)
+    return Response(stream.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="research-{run_id}.docx"'})

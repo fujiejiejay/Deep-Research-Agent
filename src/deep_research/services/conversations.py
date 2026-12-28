@@ -29,6 +29,7 @@ def evidence_catalog(turns: list[RunRecord]) -> dict[str, dict]:
     catalog = {}
     # Recent sources get priority; only previously verified supporting evidence is supplied.
     for record in reversed(turns):
+        texts = record.texts
         for claim in record.claims.values():
             if claim.verdict.value != 'supported':
                 continue
@@ -37,7 +38,7 @@ def evidence_catalog(turns: list[RunRecord]) -> dict[str, dict]:
                     continue
                 evidence = record.evidence[link.evidence_id]
                 source = record.snapshots[evidence.snapshot_id]
-                if record.texts.get(source.id, '')[evidence.start_offset:evidence.end_offset] != evidence.quote:
+                if texts.get(str(source.id), '')[evidence.start_offset:evidence.end_offset] != evidence.quote:
                     continue
                 key = f'{record.run.id}:{evidence.id}'
                 catalog.setdefault(key, {'id': key, 'claim': claim.text, 'quote': evidence.quote,
@@ -59,9 +60,20 @@ def handle_follow_up(ctx: Execution) -> bool:
     conversation_id = current.conversation_id or current.run.id
     turns = repository.turns(conversation_id, ctx.owner_id)
     previous = [r for r in turns if r.run.created_at < current.run.created_at]
+    # Never carry private document excerpts through a change of retrieval scope.
+    changed_scope = any(r.source_mode != current.source_mode for r in previous)
+    previous = [r for r in previous if r.source_mode == current.source_mode]
+    private_questions = []
+    if current.source_mode != "web":
+        # Keep the user's questions, but re-fetch internal evidence after permission changes.
+        private_questions = [{"question": r.run.user_question, "answer": "", "report_summary": []}
+                             for r in previous[-6:]]
+        previous = []
     catalog = evidence_catalog(previous)
     query = terms(current.run.user_question)
     remembered = repository.context(conversation_id, ctx.owner_id)
+    if changed_scope or current.source_mode != "web":
+        remembered = {**remembered, "summary": "", "constraints": []}
     ranked = sorted(previous[:-6], key=lambda r: len(query & terms(r.run.user_question + ' ' + (r.assistant_answer or ''))), reverse=True)
     relevant = [r for r in ranked if query & terms(r.run.user_question + ' ' + (r.assistant_answer or ''))][:3]
     selected_turns = sorted([*relevant, *previous[-6:]], key=lambda r: r.run.created_at)
@@ -70,7 +82,7 @@ def handle_follow_up(ctx: Execution) -> bool:
     context = {
         'original_question': previous[0].run.user_question if previous else '',
         'rolling_summary': remembered['summary'], 'user_constraints': remembered['constraints'],
-        'recent_turns': [{'question': r.run.user_question, 'answer': (r.assistant_answer or '')[:3500],
+        'recent_turns': private_questions + [{'question': r.run.user_question, 'answer': (r.assistant_answer or '')[:3500],
                           'report_summary': [c.text for c in r.claims.values() if c.verdict.value == 'supported'][:12]}
                          for r in selected_turns],
     }

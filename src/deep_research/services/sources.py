@@ -3,13 +3,21 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 from urllib.parse import unquote, urlsplit, urlunsplit
+from uuid import UUID, uuid5
 
 from ..persistence.memory import terms
 
 
 def normalized_query(query: str) -> str:
     return re.sub(r'[^\w+#.%-]+', ' ', query.casefold()).strip().rstrip('.')
+
+
+def source_snapshot_id(run_id: UUID, url: str, text: str) -> UUID:
+    """快照 ID 由 URL 与清洗后正文的哈希决定；同 URL 同正文在一个运行内复用同一快照。"""
+    digest = sha256(text.strip().encode()).hexdigest()
+    return uuid5(run_id, f"{url}|{digest}")
 
 
 _OFFICIAL_SUFFIXES = ('gov.cn', '.gov', '.mil', 'edu.cn', 'ac.cn')

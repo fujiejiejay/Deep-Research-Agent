@@ -5,6 +5,10 @@
 <img width="2550" height="1269" alt="image" src="https://github.com/user-attachments/assets/078a8f2a-16b2-4a90-bda0-8ec9f7829502" />
 
 
+## 升级与部署
+
+[工作区、共享知识库、费用与升级手册](docs/platform.md) 说明迁移 010–015、新增环境变量及验证方式。旧版 Chroma 和 SQL 索引独立。直接运行默认保留 Chroma，Compose 使用 SQL。首次升级请先备份并停止旧 API 和所有 Worker，避免旧进程回写旧格式。
+
 ## 本地运行
 
 需要 Python 3.11+。正式运行使用 PostgreSQL + pgvector，模型调用兼容API，网页搜索与正文提取通过Streamable HTTP MCP。历史证据语义检索的向量可在本地CPU计算。SQLite仅保留旧数据迁移和本地测试兼容。启动worker前填写模型配置；联网调研另外配置RESEARCH_MCP_SERVER_URL及对应服务凭据。

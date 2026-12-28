@@ -31,14 +31,46 @@
       : '使用自定义额度；默认最多 6 个初始任务、每次尝试 3 轮取证。必答问题始终保留覆盖。';
   }
 
+  let refreshTimer;
+  $('kb-preview').addEventListener('click', async () => {
+    const q = $('kb-query').value.trim();
+    if (!q) return;
+    try {
+      const data = await api('/api/knowledge/search', {method:'POST', body:{q}});
+      $('kb-hits').replaceChildren(...data.hits.map(hit => {
+        const row = document.createElement('li');
+        row.textContent = hit.title + ' · ' + hit.text.slice(0, 280);
+        return row;
+      }));
+      $('kb-status').textContent = '命中 ' + data.hits.length + ' 段';
+    } catch (error) { $('kb-status').textContent = error.message; }
+  });
   async function refreshKnowledge() {
     try {
       const data = await api('/api/knowledge/documents');
       const documents = data.documents || [];
+      clearTimeout(refreshTimer);
+      if (documents.some(item => ['queued','processing'].includes(item.status))) {
+        refreshTimer = setTimeout(() => {
+          if ($('kb-list').isConnected && $('kb-list').closest('dialog')?.open) refreshKnowledge();
+        }, 2500);
+      }
       $('kb-stats').textContent = documents.length + ' 篇 / ' + documents.reduce((total, item) => total + item.chunks, 0) + ' 段';
       $('kb-list').replaceChildren(...documents.map((item) => {
         const row = document.createElement('li');
-        row.append(item.filename + '（' + item.chunks + ' 段）');
+        const state = {queued:'排队中', processing:'正在索引', failed:'入库失败', ready:'可用'};
+        row.append(item.filename + '（' + item.chunks + ' 段）' + (state[item.status] || ''));
+        if (item.status === 'failed') {
+          const retry = document.createElement('button');
+          retry.type = 'button'; retry.textContent = '重试';
+          retry.addEventListener('click', async () => {
+            try {
+              await api('/api/knowledge/documents/' + encodeURIComponent(item.id) + '/retry', {method:'POST'});
+              await refreshKnowledge();
+            } catch (error) { $('kb-status').textContent = error.message; }
+          });
+          row.append(' ' + item.error, retry);
+        }
         const remove = document.createElement('button');
         remove.type = 'button'; remove.className = 'secondary'; remove.textContent = '删除';
         remove.addEventListener('click', async () => {
@@ -247,6 +279,18 @@
       const messages=data.agent_messages || [];
       $('agent-collaboration').hidden=!messages.length;
       const names=new Map(data.tasks.map(t=>[t.id,t.question]));
+      $('dependencies').hidden = !data.tasks.length;
+      $('dependency-list').replaceChildren(...data.tasks.map(task => {
+        const row = node('li');
+        const needs = (task.depends_on || []).map(id => names.get(id)).filter(Boolean);
+        const progress = data.progress_by_task?.[task.id] || [];
+        row.append(node('strong', task.question), node('p', needs.length ? '依赖 · ' + needs.join('、') : '可独立执行'));
+        for (const step of progress) {
+          row.append(node('p', '第 ' + step.step + ' 轮 · 新增来源 ' + step.new_sources +
+            ' · 新增证据 ' + step.new_evidence + ' · 解决问题 ' + step.resolved_requirements));
+        }
+        return row;
+      }));
       $('agent-messages').replaceChildren(...messages.map(message=>{
         const row=node('li');
         const kind={help:'求助',handoff:'交接',blocked:'依赖受阻'}[message.kind] || message.kind;

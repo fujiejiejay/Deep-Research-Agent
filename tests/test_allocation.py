@@ -1,12 +1,12 @@
 """Allocation contracts, concurrent call sharing and grounded finding reuse."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 from unittest import skipUnless
 from dataclasses import replace as new_context
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import test_provider_responses as execution
@@ -24,6 +24,7 @@ from deep_research.persistence.records import ResearchNotes, SearchHit
 from deep_research.persistence.runs import now, replace
 from deep_research.services.execution import StopResearch
 from deep_research.services.plans import stop_task
+from deep_research.services.retrieval import SharedRetrieval
 
 
 class AllocationTests(TestCase):
@@ -150,6 +151,12 @@ class SharedRetrievalTests(TestCase):
         self.ctx.provider=Mock()
         result=new_context(self.ctx).extract(attempt,[SearchHit(url=str(source.url),title=source.title)])
         self.assertEqual(result[0].text,self.ctx.read().texts[sid]);self.ctx.provider.extract.assert_not_called()
+
+    def test_waiting_for_shared_result_does_not_write_run_state(self):
+        attempt=self.tasks(1)[0];future=Future();future.set_result([])
+        with patch.object(self.ctx,'check_wait',wraps=self.ctx.check_wait) as check, patch.object(self.ctx,'admit') as admit:
+            self.assertEqual(SharedRetrieval.wait(self.ctx,attempt,future),[])
+        check.assert_called_once();admit.assert_not_called()
 
 
 class SharedFindingTests(TestCase):

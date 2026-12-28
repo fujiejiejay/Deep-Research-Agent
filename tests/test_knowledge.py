@@ -1,5 +1,7 @@
 """Knowledge base ingestion and hybrid retrieval without external services."""
 import tempfile
+import os
+from unittest.mock import patch
 from pathlib import Path
 from unittest import TestCase
 
@@ -13,6 +15,9 @@ class KnowledgeTests(TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.settings = Settings(_env_file=None, data_dir=Path(self.tmp.name),
                                  local_embeddings_enabled=True)
+        if os.getenv("TEST_STUB_EMBEDDINGS") == "1":
+            self.enterContext(patch("deep_research.services.knowledge.local_embedding",
+                                    return_value=[1.0] + [0.0] * 511))
         self.kb = KnowledgeBase(self.settings)
         self.owner = "owner-1"
 

@@ -10,11 +10,13 @@ import sqlite3
 import time
 
 from psycopg import sql
-from .persistence.database import Database
+from .persistence.database import Database, migrate_payload_texts
 from .settings import Settings
 
 TABLES = ('research_runs', 'research_events', 'research_preferences', 'research_memory',
-          'research_conversation_context')
+          'research_conversation_context', 'research_source_texts', 'research_requests',
+          'research_audit', 'research_publications', 'research_monthly_usage',
+          'knowledge_documents', 'knowledge_chunks')
 
 
 def migrate(settings: Settings, source_dir: Path, *, checkpoints: bool = True) -> dict:
@@ -61,6 +63,9 @@ def migrate(settings: Settings, source_dir: Path, *, checkpoints: bool = True) -
                         return stored[column] == value
                     if stored is None or any(not equal(column, value) for column, value in zip(columns, values)):
                         raise ValueError('目标数据库存在不同内容，迁移已回滚：' + table)
+                    if table == "knowledge_chunks" and row["vector_json"]:
+                        tx.run("UPDATE knowledge_chunks SET embedding=?::vector WHERE id=? AND embedding IS NULL",
+                               (row["vector_json"], row["id"]))
                     count += 1
                 counts[table] = count
             # Source archives may predate provenance columns. Preserve payload bytes.
@@ -68,6 +73,8 @@ def migrate(settings: Settings, source_dir: Path, *, checkpoints: bool = True) -
                 for evidence_id in json.loads(row['payload']).get('evidence', {}):
                     tx.run('UPDATE research_memory SET run_id=?,conversation_id=? WHERE owner_id=? AND evidence_id=? AND run_id IS NULL',
                            (row['id'], row['conversation_id'] or row['id'], 'live:' + row['owner_id'], evidence_id))
+            # 旧 SQLite 可能仍把来源正文放在 payload 里；搬到独立表后再完成导入。
+            migrate_payload_texts(tx)
         checkpoint_count = 0
         checkpoint_path = source_dir.resolve() / 'checkpoints.sqlite'
         if checkpoints and checkpoint_path.exists():

@@ -76,6 +76,24 @@ class Settings(BaseSettings):
 
     workspace_owner: UUID = UUID("09cb67d9-a7cc-42b8-b181-bfd8bc916460")
 
+    context_window: int = Field(default=128_000, ge=4096)
+    provider_context_window: int = Field(default=1_000_000, ge=4096)
+    context_recent: int = Field(default=10, ge=1, le=100)
+    context_interval: int = Field(default=20, ge=1)
+    context_trigger: float = 0.75
+    context_force: float = 0.90
+    context_floor: float = 0.35
+    context_target: float = 0.50
+    memory_idle_seconds: int = Field(default=1800, ge=0)
+    memory_auto_preferences: bool = False
+
+    @model_validator(mode="after")
+    def validate_context(self):
+        if not (0 < self.context_floor < self.context_trigger < self.context_force <= 1
+                and 0 < self.context_target < self.context_trigger):
+            raise ValueError("Invalid context compaction thresholds")
+        return self
+
     model_api_key: SecretStr | None = None
     model_base_url: str = "https://api.openai.com/v1"
     model: str | None = None
@@ -88,6 +106,8 @@ class Settings(BaseSettings):
     model_high_thinking: Literal["auto", "enabled", "disabled"] | None = None
     model_token_parameter: Literal["max_completion_tokens", "max_tokens"] = "max_completion_tokens"
     # DeepSeek supports this switch. Auto omits it for other compatible services.
+    research_max_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    thinking_api: Literal["auto", "deepseek", "effort", "toggle", "none"] = "auto"
     model_thinking: Literal["auto", "enabled", "disabled"] = "auto"
     # Set this to the chosen provider's supported maximum to remove low node caps.
     model_max_output_tokens: int = Field(default=16_384, gt=0)

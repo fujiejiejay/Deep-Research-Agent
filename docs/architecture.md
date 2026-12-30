@@ -51,3 +51,8 @@ FastAPI 验证请求并向持久化队列提交任务。后台进程用租约保
 ## MCP 检索适配
 
 Execution/SharedRetrieval仍负责预算、去重和缓存，LiveProvider将搜索/提取代理给MCPSearch，MCPClient管理Streamable HTTP会话和工具发现。默认逐URL提取，由协调器逐次记账；结构化服务可配置较大批次。适配器不把搜索摘要当正文，模型API和MCP服务错误分别处理。共享ProviderError位于adapters/errors.py，providers.py重导出以兼容旧导入，避免MCP适配器与Provider实现循环依赖。本轮尚未运行联调或回归验证。
+
+
+## 研究模式
+
+新增研究模式策略层，保存每轮模式选择与预算快照。自动选择并入意图识别，关键分析调用按档位映射原生参数，简单调用使用低投入策略。深度报告在 write_report 后进入 final_review，通过则发布，有定向缺口且预算允许时生成一个需要遵循原审批配置的新计划。复核无法完成则标记部分报告。详见 [研究模式](research-modes.md)。

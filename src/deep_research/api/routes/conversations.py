@@ -2,7 +2,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Depends, Query, Response
+from fastapi import APIRouter, Request, Header, Depends, Query, Response
 from pydantic import BaseModel, Field, ConfigDict
 
 from ...bootstrap import Application
@@ -40,7 +40,7 @@ def search_conversations(app: App, owner_id: Owner, q: str = Query(min_length=1,
 @router.get('/{conversation_id}')
 def get_conversation(conversation_id: UUID, app: App, owner_id: Owner):
     records = ConversationRepository(app.database).turns(conversation_id, owner_id)
-    catalog = evidence_catalog(records)
+    catalog = evidence_catalog(records, requested={key for r in records for key in r.answer_citation_ids})
     usage = [usage_summary(r) for r in records]
     return {'id': conversation_id, 'title': records[0].run.user_question,
             'turns': [{'run': r.run, 'request_kind': r.request_kind, 'answer': r.assistant_answer,
@@ -55,12 +55,12 @@ def get_conversation(conversation_id: UUID, app: App, owner_id: Owner):
 
 
 @router.post('/{conversation_id}/messages', status_code=202)
-def follow_up(conversation_id: UUID, body: FollowUpRequest, app: App, owner_id: Owner,
+def follow_up(request: Request, conversation_id: UUID, body: FollowUpRequest, app: App, owner_id: Owner,
                idempotency_key: str | None = Header(None, min_length=1, max_length=128, pattern=r"^[!-~]+$")):
-    return ConversationRepository(app.database).add_turn(conversation_id, owner_id, body.question,
+    return ConversationRepository(app.database).add_turn(conversation_id, owner_id, body.question, actor=request.state.actor,
         force_research=body.force_research,
         budget=resolve_budget(body, app.settings.default_budget), depth=body.depth, review_plan=body.review_plan,
-        source_mode=body.source_mode, request=request_identity(idempotency_key, body, conversation_id)).run
+        source_mode=body.source_mode, research_mode=body.requested_mode, research_skill=body.research_skill, budget_overrides=body.explicit_budget(), request=request_identity(idempotency_key, body, conversation_id)).run
 
 
 @router.delete('/{conversation_id}', status_code=204)

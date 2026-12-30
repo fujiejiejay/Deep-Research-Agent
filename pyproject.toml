@@ -39,4 +39,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # 将网页和 SQL 迁移一起装进 wheel，便于容器从安装后的包启动。
-deep_research = ["web/*.html", "web/*.css", "web/*.js", "persistence/migrations/*.sql"]
+deep_research = ["skills/*/*/SKILL.md", "web/*.html", "web/*.css", "web/*.js", "persistence/migrations/*.sql"]

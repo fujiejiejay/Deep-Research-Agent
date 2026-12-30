@@ -37,7 +37,7 @@ class TieredProviderTests(TestCase):
 
     def test_mapping_covers_every_known_purpose(self):
         self.assertEqual(set(PURPOSE_TIERS), {
-            "follow_up", "brief", "extract", "plan", "replan", "query",
+            "compress", "mode_select", "final_review", "follow_up", "brief", "extract", "plan", "replan", "query",
             "verify", "synthesize", "grounding", "compose",
         })
 

@@ -3,9 +3,11 @@ import time
 from uuid import UUID
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
+from ..skills import SkillRequest
 from ..domain.run import ResearchBudget
+from ..domain.research_mode import BudgetOverrides, ResearchMode
 from ..domain.task import TaskBudget
 from ..persistence.records import RunRecord
 from ..persistence.runs import replace
@@ -20,19 +22,51 @@ TASK_LIMITS = {'quick': (3, 2), 'standard': (6, 3), 'deep': (8, 5), 'custom': (6
 
 
 class ResearchOptions(BaseModel):
+    research_skill: SkillRequest = "auto"
     depth: Depth = 'standard'
+    research_mode: ResearchMode | None = None
+    budget_overrides: BudgetOverrides | None = None
     source_mode: Literal['web', 'kb', 'hybrid'] = 'web'
     review_plan: bool = True
     budget: ResearchBudget | None = None
+
+    @model_validator(mode="after")
+    def validate_mode_options(self):
+        if "depth" in self.model_fields_set and self.research_mode is not None:
+            raise ValueError("Use research_mode or legacy depth, not both")
+        if self.budget is not None and self.budget_overrides is not None:
+            raise ValueError("Use budget or budget_overrides, not both")
+        if self.budget_overrides:
+            self.budget_overrides.changes()
+        return self
+
+    @property
+    def requested_mode(self):
+        if self.research_mode is not None:
+            return self.research_mode
+        return None  # Existing API clients keep the legacy depth semantics.
+
+    def explicit_budget(self):
+        if self.budget is not None:
+            return self.budget.model_dump(mode="json")
+        return self.budget_overrides.model_dump(mode="json", exclude_unset=True) if self.budget_overrides else {}
 
 
 def resolve_budget(options: ResearchOptions, default: ResearchBudget) -> ResearchBudget:
     if options.budget is not None:
         return options.budget
-    if options.depth == 'custom':
-        return default
-    # Presets do not silently reintroduce a cumulative Token cap.
-    return replace(default, **PRESETS[options.depth])
+    if options.depth == 'custom' and options.requested_mode is None:
+        return replace(default, **(options.budget_overrides.changes() if options.budget_overrides else {}))
+    level = options.requested_mode or options.depth
+    level = 'standard' if level == 'auto' else level
+    from decimal import Decimal
+    changes = dict(PRESETS[level])
+    if default.max_model_cost_usd is not None:
+        changes["max_model_cost_usd"] = default.max_model_cost_usd * {
+            "quick": Decimal("0.5"), "standard": Decimal("1"), "deep": Decimal("2")}[level]
+    if options.budget_overrides:
+        changes.update(options.budget_overrides.changes())
+    return replace(default, **changes)
 
 
 def elapsed(record: RunRecord, epoch: float | None = None) -> float:

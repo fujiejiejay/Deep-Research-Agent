@@ -14,7 +14,11 @@ def make_provider(settings):
         data = json.loads(body['messages'][1]['content'])
         schema = json.loads(body['messages'][0]['content'].rsplit('\n', 1)[-1])
         keys = schema.get('properties', {})
-        if 'supported' in keys:
+        if 'verdict' in keys and 'unsupported_claim_ids' in keys:
+            payload = {'verdict':'passed'}
+        elif 'research_mode' in keys and 'action' not in keys:
+            payload = {'research_mode':'standard'}
+        elif 'supported' in keys:
             payload = {'supported': True, 'reason': 'Mock evidence supports this answer.'}
         elif 'action' in keys:
             if data['question'].strip() in {'你好', 'hello', 'hi'}:
@@ -41,6 +45,8 @@ def make_provider(settings):
             payload = {'points': []}
         else:
             payload = {'query': data.get('question', 'research') + ' evidence'}
+        if 'action' in keys:
+            payload['research_mode'] = 'quick' if data['question'].strip() in {'你好','hello','hi'} else 'standard'
         return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(payload)}}], 'usage': {'prompt_tokens': 20, 'completion_tokens': 10}})
     provider=LiveProvider(settings,transport=httpx.MockTransport(handler))
     class FixtureMCP:

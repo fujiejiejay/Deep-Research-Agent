@@ -1,6 +1,8 @@
 """适配 OpenAI 兼容模型与 MCP 搜索、正文提取工具。"""
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import math
 import re
@@ -32,7 +34,18 @@ class ModelReply:
     usage: tuple[int, int] | None
 
 
+_research_level = ContextVar("research_level", default=None)
+
+
 class LiveProvider:
+    @contextmanager
+    def thinking_scope(self, level):
+        token = _research_level.set(level)
+        try:
+            yield
+        finally:
+            _research_level.reset(token)
+
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None):
         if not settings.model or not settings.model_api_key:
             raise ValueError("在线聊天需要模型名称和模型 API Key")
@@ -130,7 +143,12 @@ class LiveProvider:
                 {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
             ],
         }
-        if self.settings.model_thinking != "auto":
+        level = _research_level.get()
+        if level is not None:
+            from ..services.research_modes import parameters
+            body, _ = parameters(self.settings, level)
+            request.update(body)
+        elif self.settings.model_thinking != "auto":
             request["thinking"] = {"type": self.settings.model_thinking}
         response = self._post(self.settings.model_base_url.rstrip("/") + "/chat/completions",
                               request, self.settings.model_api_key.get_secret_value())

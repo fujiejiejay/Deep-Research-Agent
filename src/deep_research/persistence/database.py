@@ -64,7 +64,7 @@ class Database:
         names.extend(['010_source_texts.sql', '011_requests.sql', '012_documents.sql'])
         if self.postgres:
             names.append('013_pg_documents.sql')
-        names.extend(["014_reports.sql", "015_usage.sql"])
+        names.extend(["014_reports.sql", "015_usage.sql", "016_context.sql","017_memory_controls.sql"])
         with self.transaction(write=True) as tx:
             if self.postgres:
                 # API and worker can start at the same time. Serialize the DDL.

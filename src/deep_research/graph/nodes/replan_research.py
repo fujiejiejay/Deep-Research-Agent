@@ -59,6 +59,8 @@ def replan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
         return {'action':'report'}
     changes, strategies, children, dispositions, reasons, decisions = {}, {}, {}, {}, {}, []
     for task in record.tasks.values():
+        if task.id == record.deep_supplement_task:
+            continue  # The independent review can dispatch this focused follow-up only once.
         if record.task_dispositions.get(task.id, 'active') != 'active': continue
         if any(not execution_done(record,dep) for dep in task.depends_on):
             ctx.notice('dependency_blocked','依赖尚未通过交付验收，交由总控处理，不重复启动下游任务',task_id=str(task.id))

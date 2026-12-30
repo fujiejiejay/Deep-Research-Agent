@@ -14,7 +14,7 @@ from .persistence.database import Database, migrate_payload_texts
 from .settings import Settings
 
 TABLES = ('research_runs', 'research_events', 'research_preferences', 'research_memory',
-          'research_conversation_context', 'research_source_texts', 'research_requests',
+          'research_conversation_context', 'research_segments', 'research_preference_events', 'research_preference_controls', 'research_source_texts', 'research_requests',
           'research_audit', 'research_publications', 'research_monthly_usage',
           'knowledge_documents', 'knowledge_chunks')
 

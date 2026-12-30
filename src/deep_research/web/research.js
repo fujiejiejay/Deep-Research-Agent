@@ -1,6 +1,7 @@
 /* Research settings, human plan approval and the actual durable task tree. */
 (() => {
   const depthNames = {quick:'快速',standard:'标准',deep:'深入',custom:'自定义'};
+  const modeNames = {auto:'自动',quick:'快速',standard:'标准',deep:'深度'};
   const sourceNames = {web:'联网',kb:'知识库',hybrid:'联邦混合'};
   const taskNames = {pending:'待执行',blocked:'等待依赖',running:'执行中',verified:'已核验',gaps:'仍有缺口',
     failed:'执行失败',stopped:'已停止',expanded:'已分派子任务',removed:'已移除',retry_wait:'等待重试'};
@@ -9,27 +10,82 @@
   const actionNames = {search:'检索新资料',read:'阅读已有正文',reuse:'复用同伴发现',ask_help:'请求协助',finish:'提交当前结果'};
   const handoffNames = {accepted:'验收通过',partial:'交付不足',needs_help:'等待协助',failed:'执行失败',cancelled:'已停止'};
   let presetData = null;
-  let saved = {depth:'standard',source_mode:'web',review_plan:true};
+  function skillLabel(data) {
+    if (!data.skill_selected) return '';
+    const name = Array.from($('direct-skill').options).find(o => o.value === data.skill_selected)?.text;
+    return name ? '研究方法 ' + (data.research_skill === 'auto' ? '自动 → ' : '') + name : '';
+  }
+  let saved = {research_skill:'auto',research_mode:'auto',source_mode:'web',review_plan:true,budget_overrides:{}};
+  let budgetEdits = {};
   let editors = [];
   let editDirty = false;
   let editorView = null;
 
   function updateSettingsLabel() {
-    $('research-settings').textContent = depthNames[saved.depth] + ' · ' + (sourceNames[saved.source_mode] || '联网') + ' · ' + (saved.review_plan ? '审阅计划' : '自动执行');
+    $('direct-skill').value = saved.research_skill;
+    $('direct-mode').value = saved.research_mode;
+    $('direct-source').value = saved.source_mode;
+    $('research-settings').title = modeNames[saved.research_mode] + ' · ' + sourceNames[saved.source_mode] +
+      (saved.review_plan ? ' · 审阅计划' : ' · 自动执行');
+    $('research-settings').classList.toggle('custom', Object.keys(saved.budget_overrides).length > 0 || !saved.review_plan);
   }
+  $('direct-skill').addEventListener('change', () => {
+    saved.research_skill = $('direct-skill').value;
+  });
+  $('direct-mode').addEventListener('change', () => {
+    saved.research_mode = $('direct-mode').value;
+    updateSettingsLabel();
+  });
+  $('direct-source').addEventListener('change', () => {
+    saved.source_mode = $('direct-source').value;
+    updateSettingsLabel();
+  });
+  function openLibrary() {
+    setNav(false);
+    $('kb-dialog').showModal();
+    refreshKnowledge();
+  }
+  $('library').addEventListener('click', openLibrary);
+  $('manage-kb').addEventListener('click', openLibrary);
   function fillBudget(budget) {
     $('research-searches').value = budget.max_search_calls;
     $('research-minutes').value = budget.max_elapsed_seconds === null ? '' : budget.max_elapsed_seconds / 60;
-    $('research-tokens').value = budget.max_model_tokens || '';
+    $('research-tokens').value = budget.max_model_tokens ?? '';
+    $('research-cost').value = budget.max_model_cost_usd ?? '';
     $('research-parallel').value = budget.max_parallel_tasks;
     $('research-replans').value = budget.max_replans;
   }
-  function depthDescription() {
-    const preset = presetData?.presets[$('research-depth').value];
-    $('research-depth-description').textContent = preset
-      ? '初始目标最多 ' + preset.tasks + ' 个任务，每次尝试最多 ' + preset.rounds + ' 轮取证；额度可按需要调整。'
-      : '使用自定义额度；默认最多 6 个初始任务、每次尝试 3 轮取证。必答问题始终保留覆盖。';
+  function modeBudget() {
+    const mode = $('research-mode').value;
+    return presetData.research_modes[mode === 'auto' ? 'standard' : mode].budget;
   }
+  function refreshModeBudget() {
+    fillBudget({...modeBudget(), ...budgetEdits});
+    const mode = $('research-mode').value;
+    const text = {
+      auto:'由模型结合本轮问题选择快速、标准或深度，并采用相应预算。',
+      quick:'聚焦核心问题，较低推理投入，保留事实与引用核验。',
+      standard:'覆盖主要维度，平衡分析、完整性检查和研究成本。',
+      deep:'检查假设与冲突，增加一次独立复核，必要时在预算内定向补查一次。'
+    };
+    $('research-mode-description').textContent = text[mode] +
+      ' 手动调整的预算会保留。设置只影响下一轮消息。' +
+      (modeBudget().max_model_cost_usd === null ? ' 工作区尚未配置默认费用额度。' : '');
+  }
+  const budgetFields = {
+    'research-searches':['max_search_calls', value => Number(value)],
+    'research-minutes':['max_elapsed_seconds', value => value === '' ? null : Math.max(1,Math.round(Number(value)*60))],
+    'research-tokens':['max_model_tokens', value => value === '' ? null : Number(value)],
+    'research-cost':['max_model_cost_usd', value => value === '' ? null : value],
+    'research-parallel':['max_parallel_tasks', value => Number(value)],
+    'research-replans':['max_replans', value => Number(value)]
+  };
+  for (const [id, [key, parse]] of Object.entries(budgetFields)) {
+    $(id).addEventListener('input', () => { budgetEdits[key] = parse($(id).value); });
+  }
+  $('research-budget-reset').addEventListener('click', () => {
+    budgetEdits = {}; refreshModeBudget();
+  });
 
   let refreshTimer;
   $('kb-preview').addEventListener('click', async () => {
@@ -55,11 +111,12 @@
           if ($('kb-list').isConnected && $('kb-list').closest('dialog')?.open) refreshKnowledge();
         }, 2500);
       }
-      $('kb-stats').textContent = documents.length + ' 篇 / ' + documents.reduce((total, item) => total + item.chunks, 0) + ' 段';
+      $('kb-list').hidden = !documents.length;
+      $('kb-stats').textContent = (documents.length ? documents.length + ' 篇 / ' + documents.reduce((total, item) => total + item.chunks, 0) + ' 段' : '暂无文档');
       $('kb-list').replaceChildren(...documents.map((item) => {
         const row = document.createElement('li');
         const state = {queued:'排队中', processing:'正在索引', failed:'入库失败', ready:'可用'};
-        row.append(item.filename + '（' + item.chunks + ' 段）' + (state[item.status] || ''));
+        row.append(node('span',item.filename + ' · ' + item.chunks + ' 段'), tag(state[item.status] || item.status,item.status));
         if (item.status === 'failed') {
           const retry = document.createElement('button');
           retry.type = 'button'; retry.textContent = '重试';
@@ -74,6 +131,7 @@
         const remove = document.createElement('button');
         remove.type = 'button'; remove.className = 'secondary'; remove.textContent = '删除';
         remove.addEventListener('click', async () => {
+          if (!confirm('确认删除文档“' + item.filename + '”？')) return;
           try { await api('/api/knowledge/documents/' + encodeURIComponent(item.id), {method:'DELETE'}); await refreshKnowledge(); }
           catch (error) { $('kb-status').textContent = error.message; }
         });
@@ -83,7 +141,8 @@
   }
   $('kb-upload').addEventListener('click', async () => {
     const files = [...($('kb-file').files || [])];
-    if (!files.length) return;
+    if (!files.length) { $('kb-status').textContent = '请先选择文档'; return; }
+    $('kb-upload').disabled = true;
     $('kb-status').textContent = '上传中…';
     try {
       for (const file of files) {
@@ -92,31 +151,27 @@
       }
       $('kb-status').textContent = '已上传'; $('kb-file').value = ''; await refreshKnowledge();
     } catch (error) { $('kb-status').textContent = error.message; }
+    finally { $('kb-upload').disabled = false; }
   });
   $('research-settings').addEventListener('click', async () => {
     try {
       presetData ||= await api('/api/runs/options');
-      $('research-depth').value = saved.depth;
+      $('research-mode').value = saved.research_mode || 'auto';
+      budgetEdits = structuredClone(saved.budget_overrides || {});
       $('research-source').value = saved.source_mode || 'web';
       $('research-review').checked = saved.review_plan;
-      refreshKnowledge();
-      fillBudget(saved.budget || presetData.presets[saved.depth]?.budget || presetData.default_budget);
-      depthDescription(); $('research-options-error').textContent = ''; $('research-dialog').showModal();
+      refreshModeBudget();
+      $('research-options-error').textContent = '';
+      $('research-dialog').showModal();
+      $('research-dialog').scrollTop = 0;
     } catch(error) { notice(error.message); }
   });
-  $('research-depth').addEventListener('change', () => {
-    fillBudget(presetData.presets[$('research-depth').value]?.budget || presetData.default_budget);
-    depthDescription();
-  });
+  $('research-mode').addEventListener('change', refreshModeBudget);
   $('research-options-cancel').addEventListener('click', () => $('research-dialog').close());
   $('research-options-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    const minutes = $('research-minutes').value;
-    const tokens = $('research-tokens').value;
-    saved = {depth:$('research-depth').value,source_mode:$('research-source').value,review_plan:$('research-review').checked,
-      budget:{max_search_calls:Number($('research-searches').value),max_elapsed_seconds:minutes ? Math.max(1,Math.round(Number(minutes)*60)) : null,
-        max_model_tokens:tokens ? Number(tokens) : null,max_parallel_tasks:Number($('research-parallel').value),
-        max_replans:Number($('research-replans').value),max_model_cost_usd:null}};
+    saved = {research_skill:saved.research_skill, research_mode:$('research-mode').value, source_mode:$('research-source').value,
+      review_plan:$('research-review').checked, budget_overrides:structuredClone(budgetEdits)};
     updateSettingsLabel(); $('research-dialog').close();
   });
 
@@ -221,6 +276,7 @@
     function branch(row,number) {
       visited.add(row.task.id);
       const li = node('li',undefined,'task-branch');
+      li.dataset.state = row.status;
       const head = node('div',undefined,'task-head');
       const rateLimited=row.status==='failed' && row.error?.message?.includes('HTTP 429');
       const failureLabel=rateLimited?(row.error.message.includes('MCP')?'搜索工具限流':'模型限流'):(taskNames[row.status] || row.status);
@@ -266,11 +322,19 @@
     }
     $('tasks').replaceChildren(...rows.filter(row => !row.task.parent_task_id).map((row,index) => branch(row,String(index+1))));
   }
+  updateSettingsLabel();
   window.researchControls = {
+    skillLabel,
+    resetSkill() {
+      saved.research_skill = 'auto';
+      updateSettingsLabel();
+    },
     options:() => structuredClone(saved),
     render(view,data) {
       if (!view.researchSettingsInitialized) {
-        saved = {depth:data.depth,source_mode:data.source_mode || 'web',review_plan:data.review_plan,budget:data.run.budget}; updateSettingsLabel(); view.researchSettingsInitialized = true;
+        saved = {research_skill:data.research_skill || 'auto', research_mode:data.research_mode || (data.depth === 'custom' ? 'standard' : data.depth),
+          source_mode:data.source_mode || 'web', review_plan:data.review_plan,
+          budget_overrides:data.research_mode ? (data.mode_budget_overrides || {}) : data.run.budget}; updateSettingsLabel(); view.researchSettingsInitialized = true;
       }
       const budget = data.run.budget;
       $('scheduler-status').hidden = !data.tasks.length;
@@ -301,9 +365,17 @@
       $('allocation-summary').hidden = !data.plan;
       $('allocation-basis').textContent = data.plan?.allocation_basis || '按可独立回答的研究子问题分工';
       $('allocation-notes').replaceChildren(...(data.plan?.allocation_notes || []).map(text => node('li',text)));
-      $('budget-progress').textContent = depthNames[data.depth] + ' · 本轮检索/提取 ' + data.usage.searches + '/' + budget.max_search_calls +
+      const selected = data.research_mode === 'auto'
+        ? '自动 → ' + (modeNames[data.mode_selected] || '判断中') : (modeNames[data.mode_selected || data.research_mode] || depthNames[data.depth] || '标准');
+      $('research-mode-status').textContent = ['研究模式 · ' + selected, skillLabel(data)].filter(Boolean).join('　');
+      const reviewNames = {passed:'独立复核通过',supplementing:'独立复核要求定向补查',supplement_verified:'复核补查已核验',
+        incomplete:'独立复核仍有缺口',unavailable:'独立复核未完成'};
+      $('deep-review-status').hidden = !data.deep_review?.status;
+      $('deep-review-status').textContent = reviewNames[data.deep_review?.status] || '';
+      $('budget-progress').textContent = selected + ' · 本轮检索/提取 ' + data.usage.searches + '/' + budget.max_search_calls +
         ' · 已执行 ' + Math.floor(data.elapsed_seconds || 0) + ' 秒/' + (budget.max_elapsed_seconds === null ? '不限' : budget.max_elapsed_seconds + ' 秒') +
         ' · Token 预算 ' + data.usage.budget_tokens + '/' + (budget.max_model_tokens ?? '不限') +
+        ' · 费用上限 ' + (budget.max_model_cost_usd === null ? '未设置' : '$' + budget.max_model_cost_usd) +
         ' · 资料复用 ' + (data.reuse?.retrieval || 0) + ' 次 · 发现复用 ' + (data.reuse?.findings || 0) + ' 条';
       renderEditor(view,data); renderTree(view,data);
     }

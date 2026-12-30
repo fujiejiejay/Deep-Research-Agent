@@ -3,7 +3,7 @@
 import json
 import time
 from contextlib import contextmanager, nullcontext
-from threading import local
+from threading import local, Lock
 from dataclasses import dataclass, field
 from decimal import Decimal
 from urllib.parse import urlsplit
@@ -44,6 +44,7 @@ class Execution:
     _attempt_scope: object = field(default_factory=local, init=False, repr=False)
     _failed_verifications: set[str] = field(default_factory=set, init=False, repr=False)
     defer_rate_limits: bool = False
+    _mode_lock: object = field(default_factory=Lock, init=False, repr=False)
 
     def check_model_wait(self, attempt_id=None):
         if self._model_failure is not None:raise self._model_failure
@@ -117,6 +118,9 @@ class Execution:
                     call.prices = (self.settings.input_price_per_million, self.settings.output_price_per_million)
             cost = self._cost(tokens, 0, upper=True, prices=call.prices if call else None)
             ceiling = budget.max_model_cost_usd
+            if self.settings.research_max_cost_usd is not None:
+                admin_ceiling = Decimal(str(self.settings.research_max_cost_usd))
+                ceiling = min(ceiling, admin_ceiling) if ceiling is not None else admin_ceiling
             if ceiling is not None:
                 if cost is None and tokens:
                     raise StopResearch("设置费用上限时需要配置模型单价")
@@ -261,6 +265,14 @@ class Execution:
 
     def ask(self, purpose: str, instruction: str, data: dict, response_type: type[BaseModel],
             attempt_id: UUID | None = None):
+        from .research_modes import resolve, call_level
+        record = self.read()
+        if purpose in {"mode_select","compress"} or (purpose == "follow_up" and record.research_mode == "auto" and not record.mode_selected):
+            level = "quick"
+        else:
+            level = call_level(resolve(self), purpose)
+        from ..skills import guidance
+        instruction += guidance(record.skill_selected, purpose)
         route = getattr(type(self.provider), "for_purpose", None)
         provider = route(self.provider, purpose) if route else self.provider
         from .gateway import invoke
@@ -271,7 +283,7 @@ class Execution:
             waiting = time.monotonic()
             with span("llm." + purpose, run_id=str(self.run_id), attempt_id=str(attempt_id or "")):
                 with slot(target, lambda: self.check_model_wait(attempt_id)) if slot else nullcontext():
-                    return self._ask(purpose, instruction, data, response_type, attempt_id, waiting, target)
+                    return self._ask(purpose, instruction, data, response_type, attempt_id, waiting, target, level)
 
         try:
             return invoke(provider, call)
@@ -281,8 +293,13 @@ class Execution:
             raise
 
     def _ask(self, purpose: str, instruction: str, data: dict, response_type: type[BaseModel],
-             attempt_id: UUID | None = None, waiting: float | None = None, provider=None):
+             attempt_id: UUID | None = None, waiting: float | None = None, provider=None, research_level=None):
         provider = provider or self.provider
+        from .research_modes import ANALYSIS, PLANNING
+        if research_level and purpose in {"plan", "replan"}:
+            instruction += "\n" + PLANNING[research_level]
+        elif research_level and purpose in {"verify", "synthesize", "grounding", "compose", "final_review", "follow_up"}:
+            instruction += "\n" + ANALYSIS[research_level]
         schema = response_type.model_json_schema()
         data = {**data, '_current_time_utc': now().isoformat()}
         correction = ''
@@ -301,6 +318,12 @@ class Execution:
             current_instruction = instruction + correction
             prompt = json.dumps([current_instruction, data, schema], ensure_ascii=False).encode()
             max_output = self.settings.model_max_output_tokens
+            if purpose == "mode_select":
+                max_output = min(max_output, 1024)
+            if purpose == "compress":
+                max_output = min(max_output, 2048)
+            from .context_window import output_limit
+            max_output = output_limit(self.settings, prompt, max_output, conversation=purpose in {"compress","follow_up"})
             # Explicit finite budgets still bound requests; None bypasses token caps.
             record = self.read()
             prompt_reservation = len(prompt) + 128
@@ -322,10 +345,19 @@ class Execution:
             call = ModelCall(id=uuid4(), purpose=purpose, model=model_name,
                              attempt_id=attempt_id, try_number=index + 1, started_at=now(), reserved_tokens=reserved,
                              logical_request_id=logical_id,retry_kind=retry_kind,wait_seconds=max(0,time.monotonic()-waiting))
+            if research_level:
+                from .research_modes import parameters
+                config = getattr(provider, "settings", None)
+                body, control = parameters(config or self.settings, research_level)
+                call.research_mode = research_level
+                call.thinking_control = control
+                call.reasoning_effort = body.get("reasoning_effort")
             self.admit(attempt_id, tokens=reserved, call=call)
             sent=time.monotonic()
             try:
-                reply = provider.ask(purpose, current_instruction, data, schema, max_output)
+                scope = getattr(type(provider), "thinking_scope", None)
+                with scope(provider, research_level) if scope else nullcontext():
+                    reply = provider.ask(purpose, current_instruction, data, schema, max_output)
             except StopResearch as error:
                 # Provider gates check cancellation before sending; release an unsent reservation.
                 self.settle(attempt_id,reserved,(0,0),call_id=call.id,status='failed',error=str(error))

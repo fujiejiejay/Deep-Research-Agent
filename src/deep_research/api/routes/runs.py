@@ -21,6 +21,7 @@ from ...services.queueing import scheduling_summary
 from ...services.reports import report_has_results, research_diagnostics
 from ...services.control import ResearchOptions, resolve_budget, elapsed, pause_clock, tree, task_budget, PRESETS, TASK_LIMITS
 from ...services.plans import EditPlan, ApprovePlan, edit_plan, approve_plan, stop_task
+from ...services.research_modes import mode_presets
 from ..dependencies import application, owner, request_identity
 
 
@@ -31,6 +32,7 @@ TERMINAL = {RunStatus.COMPLETED, RunStatus.PARTIAL, RunStatus.FAILED, RunStatus.
 
 
 class CreateRun(ResearchOptions):
+    project_id: UUID | None = None
     model_config = ConfigDict(extra='forbid')
     question: Annotated[NonEmptyText, Field(max_length=2400)]
     budget: ResearchBudget | None = None
@@ -50,18 +52,19 @@ class ResumeRun(BaseModel):
 def research_options(app: App, owner_id: Owner):
     return {'presets': {key: {'budget': resolve_budget(ResearchOptions(depth=key), app.settings.default_budget),
                               'tasks': TASK_LIMITS[key][0], 'rounds': TASK_LIMITS[key][1]} for key in PRESETS},
-            'default_budget': app.settings.default_budget}
+            'default_budget': app.settings.default_budget,
+            'research_modes': mode_presets(app.settings)}
 
 
 @router.post("", status_code=202)
-def create_run(body: CreateRun, app: App, owner_id: Owner,
+def create_run(request: Request, body: CreateRun, app: App, owner_id: Owner,
                idempotency_key: str | None = Header(None, min_length=1, max_length=128, pattern=r"^[!-~]+$")):
     moment = now()
     run = ResearchRun(id=uuid4(), owner_id=owner_id, user_question=body.question,
                       budget=resolve_budget(body, app.settings.default_budget), status=RunStatus.QUEUED,
                       created_at=moment, updated_at=moment)
-    return app.runs.create(run, request_kind="message",depth=body.depth, review_plan=body.review_plan,
-                           source_mode=body.source_mode, request=request_identity(idempotency_key, body)).run
+    return app.runs.create(run, actor=request.state.actor, project_id=body.project_id, request_kind="message",depth=body.depth, review_plan=body.review_plan,
+                           source_mode=body.source_mode, research_mode=body.requested_mode, research_skill=body.research_skill, budget_overrides=body.explicit_budget(), request=request_identity(idempotency_key, body)).run
 
 
 @router.get("")
@@ -75,6 +78,8 @@ def get_run(run_id: UUID, app: App, owner_id: Owner):
     return {
         "run": record.run,
         "mode": record.mode,
+        "context_usage": record.context_usage,
+        "project_id": record.project_id,
         "conversation_id": record.conversation_id or record.run.id,
         "request_kind": record.request_kind,
         "assistant_answer": record.assistant_answer,
@@ -93,6 +98,10 @@ def get_run(run_id: UUID, app: App, owner_id: Owner):
         'scheduling':scheduling_summary(record),
         "replan_count": record.replan_count,
         "replan_notes": record.replan_notes,
+         'research_mode': record.research_mode, 'mode_selected': record.mode_selected,
+        'research_skill': record.research_skill, 'skill_selected': record.skill_selected,
+        'mode_effective': record.mode_selected if record.research_mode else record.depth,
+        'deep_review': record.deep_review, 'mode_budget_overrides': record.mode_budget_overrides,
         'depth': record.depth, 'source_mode': record.source_mode, 'review_plan': record.require_plan_review,
         'task_tree': tree(record),
         'planned_queries': record.follow_up_queries,
@@ -190,6 +199,8 @@ def resume(run_id: UUID, app: App, owner_id: Owner, body: ResumeRun = ResumeRun(
             raise InvalidTransition("续跑需要剩余预算，请增加检索或模型额度后重试")
         moment = now()
         record.run = replace(record.run, budget=budget)
+        if body.budget is not None and record.research_mode is not None:
+            record.mode_budget_overrides = budget.model_dump(mode="json")
         for key, task in record.tasks.items():
             updated = task_budget(record)
             if budget.max_model_tokens is not None and task.budget.max_model_tokens is not None:
@@ -230,6 +241,8 @@ def resume(run_id: UUID, app: App, owner_id: Owner, body: ResumeRun = ResumeRun(
         for key in record.generated_analysis_ids:
             record.claims.pop(key, None)
         record.generated_analysis_ids = []
+        record.deep_review_cycle = None
+        record.deep_review = {}
         record.cycle += 1
         record.run = replace(record.run, status=RunStatus.QUEUED, budget=budget)
 

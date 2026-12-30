@@ -11,7 +11,9 @@ from ..domain.evidence import Claim, Evidence, SourceSnapshot
 from ..domain.memory import EvidenceMemory
 from ..domain.plan import PlanVersion
 from ..domain.report import ResearchReport
-from ..domain.run import ResearchRun
+from ..domain.run import ResearchRun, ResearchBudget
+from ..skills import Skill, SkillRequest
+from ..domain.research_mode import ModeLevel, ResearchMode
 from ..domain.task import Finding, ResearchTask, TaskAttempt, TaskResult, AgentDecision, AgentProgress, AgentMessage
 
 
@@ -46,6 +48,9 @@ class ResearchNotes(BaseModel):
 
 
 class ModelCall(BaseModel):
+    research_mode: ModeLevel | None = None
+    thinking_control: str | None = None
+    reasoning_effort: str | None = None
     prices: tuple[float, float] | None = None
     id: UUID
     purpose: str
@@ -79,6 +84,17 @@ class SchedulerState(BaseModel):
 
 
 class RunRecord(BaseModel):
+    research_skill: SkillRequest = "general"
+    skill_selected: Skill | None = None
+    research_mode: ResearchMode | None = None
+    mode_selected: ModeLevel | None = None
+    mode_base_budget: ResearchBudget | None = None
+    mode_budget_overrides: dict = Field(default_factory=dict)
+    mode_cost_ceiling: Decimal | None = None
+    deep_review_cycle: int | None = None
+    deep_review: dict = Field(default_factory=dict)
+    deep_supplement_used: bool = False
+    deep_supplement_task: UUID | None = None
     """The database owns durable business state. Checkpoints hold graph cursors."""
 
     run: ResearchRun
@@ -90,6 +106,9 @@ class RunRecord(BaseModel):
     follow_up_route: Literal["answer", "research"] | None = None
     force_research: bool = False
     conversation_context: str = ""
+    actor: str | None = None
+    project_id: UUID | None = None
+    context_usage: dict = Field(default_factory=dict)
     assistant_answer: str | None = None
     answer_citation_ids: list[str] = Field(default_factory=list)
     # web = live search; kb = user knowledge base; hybrid = both. 'library' is a legacy alias.

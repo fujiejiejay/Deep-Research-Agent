@@ -42,7 +42,9 @@ def report(run_id: UUID, app: App, owner_id: Owner):
     quality = {"claims": len(claims), "sources": len({str(c["source"].url) for c in citations.values()}),
                "disputed": sum(c.verdict.value == "disputed" for c in claims.values()),
                "unanswered": len(record.report.unanswered_required_questions)}
-    return {"versions": [dict(v) for v in versions], "quality": quality, "report": record.report, "claims": claims, "citations": citations, "markdown": record.markdown}
+    return {"research_skill": record.research_skill, "skill_selected": record.skill_selected,
+            "research_mode": record.research_mode, "mode_selected": record.mode_selected,
+            "deep_review": record.deep_review, "versions": [dict(v) for v in versions], "quality": quality, "report": record.report, "claims": claims, "citations": citations, "markdown": record.markdown}
 
 
 @router.get("/{run_id}/report.md")

@@ -190,9 +190,14 @@ def main(argv: list[str] | None = None):
     application = assemble()
     from .services.telemetry import configure
     configure(application.settings)
+    next_memory_check = 0.0
     with worker_runtime(application,args.lane) as (provider, graph, research_graph):
         while not stopping.is_set():
             try:
+                if time.monotonic() >= next_memory_check and args.lane in ('all', 'research'):
+                    next_memory_check = time.monotonic() + 30
+                    from .services.preferences import consolidate
+                    consolidate(application.database)
                 if not process_next(application, provider, graph, research_graph,args.lane):
                     stopping.wait(0.7)
             except Exception:

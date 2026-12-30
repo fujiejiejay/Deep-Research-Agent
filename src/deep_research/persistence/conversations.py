@@ -33,15 +33,31 @@ class ConversationRepository:
         return [{'id': row['id'], 'user_question': row['user_question'], 'updated_at': row['activity'],
                  'turn_count': row['turns'], 'deleted': deleted} for row in rows]
 
-    def turns(self, conversation_id: UUID, owner_id: UUID) -> list[RunRecord]:
+    def turns(self, conversation_id: UUID, owner_id: UUID, *, for_context=False) -> list[RunRecord]:
         with self.database.transaction() as tx:
             root = tx.run("SELECT id FROM research_runs WHERE id=? AND conversation_id=id AND owner_id=? AND mode='live' AND deleted_at IS NULL",
                           (str(conversation_id), str(owner_id))).fetchone()
             if root is None:
                 raise RunNotFound
-            rows = tx.run("SELECT payload FROM research_runs WHERE conversation_id=? AND owner_id=? AND mode='live' AND deleted_at IS NULL",
+            projection = "payload"
+            if for_context:
+                # Exclude notebooks, planning, tool logs and model call ledgers from follow-up reads.
+                fields = ("run", "source_mode", "assistant_answer", "markdown", "claims",
+                          "snapshots", "evidence", "context_usage")
+                if tx.postgres:
+                    projection = "jsonb_build_object(" + ",".join(
+                        f"'{key}', payload::jsonb->'{key}'" for key in fields) + ")::text AS payload"
+                else:
+                    projection = "json_extract(payload," + ",".join(f"'$.{key}'" for key in fields) + ") AS payload"
+            rows = tx.run("SELECT " + projection + " FROM research_runs WHERE conversation_id=? AND owner_id=? AND mode='live' AND deleted_at IS NULL",
                           (str(conversation_id), str(owner_id))).fetchall()
-        records = [attach(self.database, RunRecord.model_validate_json(row['payload'])) for row in rows]
+        def unpack(row):
+            if for_context:
+                data = json.loads(row["payload"])
+                values = data.items() if self.database.postgres else zip(fields, data)
+                return RunRecord.model_validate({k:v for k,v in values if v is not None})
+            return RunRecord.model_validate_json(row['payload'])
+        records = [attach(self.database, unpack(row)) for row in rows]
         return sorted(records, key=lambda r: (r.run.created_at, str(r.run.id)))
 
     def search(self, owner_id: UUID, question: str, offset: int = 0, limit: int = 30) -> list[dict]:
@@ -64,9 +80,9 @@ class ConversationRepository:
                             'question': record.run.user_question, 'excerpt': text[start:start + 320], 'status': record.run.status})
         return results
 
-    def add_turn(self, conversation_id: UUID, owner_id: UUID, question: str, *, force_research: bool = False,
+    def add_turn(self, conversation_id: UUID, owner_id: UUID, question: str, *, actor=None, force_research: bool = False,
                  source_mode: str = 'web', budget=None, request=None,
-                 depth: str = 'custom', review_plan: bool = False) -> RunRecord:
+                 depth: str = 'custom', review_plan: bool = False, research_mode=None, budget_overrides=None, research_skill="general") -> RunRecord:
         source_mode = validate_mode(self.database.settings, source_mode)
         run_id = uuid4()
         with self.database.transaction(write=True) as tx:
@@ -78,28 +94,38 @@ class ConversationRepository:
                           (str(conversation_id), str(owner_id))).fetchone()
             if root is None:
                 raise RunNotFound
-            rows = tx.run('SELECT payload FROM research_runs WHERE conversation_id=? AND owner_id=? AND deleted_at IS NULL',
-                          (str(conversation_id), str(owner_id))).fetchall()
-            turns = sorted((RunRecord.model_validate_json(row['payload']) for row in rows), key=lambda r: r.run.created_at)
-            if any(r.run.status in ACTIVE for r in turns):
+            # The row lock serializes appends. Avoid deserializing every report just to get the parent.
+            if tx.run("SELECT id FROM research_runs WHERE conversation_id=? AND owner_id=? AND deleted_at IS NULL "
+                      "AND status IN ('queued','running','awaiting_clarification','awaiting_plan') LIMIT 1",
+                      (str(conversation_id), str(owner_id))).fetchone():
                 raise InvalidTransition('请等待当前回答结束，或先取消尚未完成的任务')
+            created = "payload::jsonb->'run'->>'created_at'" if tx.postgres else "json_extract(payload,'$.run.created_at')"
+            parent = tx.run("SELECT id FROM research_runs WHERE conversation_id=? AND owner_id=? AND deleted_at IS NULL "
+                            "ORDER BY "+created+" DESC,id DESC LIMIT 1", (str(conversation_id),str(owner_id))).fetchone()
+            project = "payload::jsonb->>'project_id'" if tx.postgres else "json_extract(payload,'$.project_id')"
+            project_id = tx.run("SELECT "+project+" AS project FROM research_runs WHERE id=?", (str(conversation_id),)).fetchone()['project']
             moment = now()
             run = ResearchRun(id=run_id, owner_id=owner_id, user_question=question,
                               budget=budget or self.database.settings.default_budget, status=RunStatus.QUEUED,
                               created_at=moment, updated_at=moment)
-            record = RunRecord(run=run, conversation_id=conversation_id, parent_run_id=turns[-1].run.id,
+            record = RunRecord(run=run, actor=actor, research_skill=research_skill, project_id=project_id, conversation_id=conversation_id, parent_run_id=parent['id'],
                                request_kind='follow_up', force_research=force_research, usage_version=2,
                                source_mode=source_mode, depth=depth, require_plan_review=review_plan)
+            from ..services.research_modes import initialise
+            initialise(record, self.database.settings, research_mode, budget_overrides)
             record.scheduler.lane='interactive';record.scheduler.enqueued_at=time.time()
             tx.run('INSERT INTO research_runs (id, owner_id, mode, status, changed_at, payload, conversation_id,queue_lane) VALUES (?, ?, ?, ?, ?, ?, ?,?)',
                    (str(run.id), str(owner_id), 'live', 'queued', moment.isoformat(), record.model_dump_json(), str(conversation_id),'interactive'))
             RunRepository._event(tx, run.id, 'queued', {'message': '消息已加入队列'})
         return record
 
-    def context(self, conversation_id: UUID, owner_id: UUID) -> dict:
+    def context(self, conversation_id: UUID, owner_id: UUID, *, mixed=False) -> dict:
         with self.database.transaction() as tx:
-            row = tx.run('SELECT summary, constraints_json, memory_enabled FROM research_conversation_context WHERE conversation_id=? AND owner_id=?',
+            row = tx.run('SELECT summary, constraints_json, memory_enabled, source_mode FROM research_conversation_context WHERE conversation_id=? AND owner_id=?',
                          (str(conversation_id), str(owner_id))).fetchone()
+        # Old mixed-scope summaries have no provenance. Don't assume they're safe for web requests.
+        if row and mixed and row['source_mode'] != 'web':
+            return {'summary': '', 'constraints': [], 'memory_enabled': bool(row['memory_enabled'])}
         return {'summary': row['summary'], 'constraints': json.loads(row['constraints_json']),
                 'memory_enabled': bool(row['memory_enabled'])} if row else {'summary': '', 'constraints': [], 'memory_enabled': True}
 
@@ -121,6 +147,8 @@ class ConversationRepository:
                 raise RunNotFound
             tx.run('INSERT INTO research_conversation_context(conversation_id,owner_id,memory_enabled) VALUES(?,?,0) '
                    'ON CONFLICT(conversation_id) DO UPDATE SET memory_enabled=0', (str(conversation_id), str(owner_id)))
+            tx.run('DELETE FROM research_preference_events WHERE owner_id=? AND conversation_id=?',
+                   (str(owner_id), str(conversation_id)))
             tx.run('DELETE FROM research_memory WHERE owner_id=? AND conversation_id=?',
                    ('live:' + str(owner_id), str(conversation_id)))
 

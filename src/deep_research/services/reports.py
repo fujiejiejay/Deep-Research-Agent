@@ -154,6 +154,20 @@ def render_markdown(record: RunRecord, report: ResearchReport) -> str:
                "unavailable": "正文复核不可用，仅保留已核验结论", "facts_only": "仅展示已核验结论"}
     if report.verification in quality:
         lines.extend(["**复核状态** " + quality[report.verification], ""])
+    if record.skill_selected:
+        from ..skills import label
+        prefix = "自动 → " if record.research_skill == "auto" else ""
+        lines.extend(["**研究方法** " + prefix + label(record.skill_selected), ""])
+    if record.research_mode:
+        from .research_modes import NAMES
+        label = NAMES[record.research_mode]
+        if record.research_mode == "auto":
+            label += " → " + NAMES.get(record.mode_selected, "判断中")
+        lines.extend(["**研究模式** " + label, ""])
+        if record.deep_review:
+            statuses = {"passed":"已通过", "incomplete":"仍有缺口", "unavailable":"未完成",
+                        "supplement_verified":"补查已核验", "supplementing":"正在补查"}
+            lines.extend(["**独立复核** " + statuses.get(record.deep_review.get("status"), "待完成"), ""])
     # 同一个证据在所有章节里共用一个引用编号。
     displayed = {}
     assumptions = [f"- {_text(item)}" for item in record.run.brief.assumptions] if record.run.brief else []

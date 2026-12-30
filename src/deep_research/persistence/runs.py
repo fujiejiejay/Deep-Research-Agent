@@ -113,12 +113,14 @@ class RunRepository:
             raise InvalidTransition('幂等键已用于其他请求或已删除的任务')
         return RunRecord.model_validate_json(row['payload'])
 
-    def create(self, run: ResearchRun, *, request_kind: str = "research", source_mode: str = 'web',
-               depth: str = 'custom', review_plan: bool = False, request=None) -> RunRecord:
+    def create(self, run: ResearchRun, *, actor=None, project_id=None, request_kind: str = "research", source_mode: str = 'web',
+               depth: str = 'custom', review_plan: bool = False, request=None, research_mode=None, budget_overrides=None, research_skill="general") -> RunRecord:
         source_mode = validate_mode(self.database.settings, source_mode)
-        record = RunRecord(run=run, mode=self.database.settings.mode, conversation_id=run.id, request_kind=request_kind,
+        record = RunRecord(run=run, actor=actor, research_skill=research_skill, project_id=project_id, mode=self.database.settings.mode, conversation_id=run.id, request_kind=request_kind,
                            usage_version=2, source_mode=source_mode,
                            depth=depth, require_plan_review=review_plan)
+        from ..services.research_modes import initialise
+        initialise(record, self.database.settings, research_mode, budget_overrides)
         with self.database.transaction(write=True) as tx:
             prior = self.replay(tx, run.owner_id, run.id, request)
             if prior:

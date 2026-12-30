@@ -6,6 +6,9 @@ keeps using a single LiveProvider.
 from .providers import LiveProvider
 
 PURPOSE_TIERS = {
+    "compress": "low",
+    "mode_select": "low",
+    "final_review": "high",
     "follow_up": "low",
     "brief": "low",
     "extract": "low",

@@ -4,6 +4,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..services.execution import Execution
 from .nodes.parse_request import parse_request
+from .nodes.final_review import final_review
 from .nodes.plan_research import plan_research
 from .nodes.review_plan import review_plan
 from .nodes.publish_report import publish_report
@@ -19,7 +20,7 @@ from .state import GraphState
 def build_graph(checkpointer):
     graph = StateGraph(GraphState, context_schema=Execution)
     for node in (parse_request, recall_memory, plan_research, review_plan, schedule_tasks, run_research,
-                 verify_evidence, replan_research, write_report, publish_report):
+                 verify_evidence, replan_research, write_report, final_review, publish_report):
         graph.add_node(node.__name__, node)
 
     graph.add_edge(START, "parse_request")
@@ -36,6 +37,8 @@ def build_graph(checkpointer):
     graph.add_edge("verify_evidence", "replan_research")
     graph.add_conditional_edges("replan_research", lambda state: state["action"],
                                 {"resume": "review_plan", "report": "write_report"})
-    graph.add_edge("write_report", "publish_report")
+    graph.add_edge("write_report", "final_review")
+    graph.add_conditional_edges("final_review", lambda state: state["action"],
+                                {"publish": "publish_report", "review": "review_plan"})
     graph.add_edge("publish_report", END)
     return graph.compile(checkpointer=checkpointer)

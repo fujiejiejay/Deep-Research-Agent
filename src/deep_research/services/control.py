@@ -18,7 +18,7 @@ PRESETS = {
     'standard': dict(max_search_calls=30, max_elapsed_seconds=900, max_parallel_tasks=4, max_replans=2),
     'deep': dict(max_search_calls=60, max_elapsed_seconds=1800, max_parallel_tasks=6, max_replans=4),
 }
-TASK_LIMITS = {'quick': (3, 2), 'standard': (6, 3), 'deep': (8, 5), 'custom': (6, 3)}
+TASK_LIMITS = {'quick': (2, 2), 'standard': (4, 3), 'deep': (6, 5), 'custom': (6, 3)}
 
 
 class ResearchOptions(BaseModel):

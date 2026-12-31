@@ -46,9 +46,11 @@ return 1
 
 class RedisQueue:
     def __init__(self, settings):
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
         self.client = redis.Redis.from_url(
-            settings.redis_url, socket_timeout=settings.redis_timeout,
-            socket_connect_timeout=settings.redis_timeout, decode_responses=True,
+            settings.redis_url, socket_timeout=settings.redis_timeout, retry=Retry(NoBackoff(), 0),
+            socket_connect_timeout=min(1.0, settings.redis_timeout), decode_responses=True,
         )
         self.prefix = f"{settings.redis_prefix}:{settings.mode}"
         self.lease_seconds = 60

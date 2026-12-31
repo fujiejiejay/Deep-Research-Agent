@@ -9,7 +9,6 @@ from ..domain.report import (ReportBlock, ReportCoverage, ReportSection, ReportS
 from ..persistence.records import RunRecord
 from ..persistence.runs import now
 from .evidence import gaps_for
-from .usage import usage_summary
 
 
 def report_claim_ids(report: ResearchReport) -> list:
@@ -30,7 +29,7 @@ def report_claim_ids(report: ResearchReport) -> list:
 
 def _requirement_question(description: str) -> str:
     marker = "；必答事项："
-    return description.split(marker, 1)[1].strip() if marker in description else description
+    return description.rsplit(marker, 1)[-1].rsplit("；父任务要求：", 1)[-1].strip()
 
 
 def _claim_label(claim) -> str:
@@ -39,6 +38,36 @@ def _claim_label(claim) -> str:
     if claim.verdict == ClaimVerdict.INSUFFICIENT:
         return "未达取证要求 · " if claim.evidence else "证据不足 · "
     return ""
+
+
+def coverage_rows(record):
+    """Group parent and child checks by question. All required checks must pass."""
+    rows = {}
+    for task in record.tasks.values():
+        if not task.required or record.task_dispositions.get(task.id) == "removed":
+            continue
+        gaps = {g.requirement_key for g in gaps_for(record, task.id, verified=True)}
+        for requirement in task.requirements:
+            if not requirement.required:
+                continue
+            question = _requirement_question(requirement.description)
+            rows[question] = rows.get(question, True) and requirement.key not in gaps
+    return rows
+
+
+def research_stage(record):
+    status = record.run.status.value
+    if status != "running":
+        return {"queued": "等待开始", "awaiting_plan": "确认计划", "awaiting_clarification": "等待补充信息",
+                "completed": "已完成", "partial": "部分完成", "failed": "未完成", "cancelled": "已取消"}.get(status, "")
+    if not record.run.brief:
+        return "理解问题"
+    if not record.plans:
+        return "制定计划"
+    purpose = next((c.purpose for c in reversed(record.model_calls) if c.status == "in_flight"), "")
+    return {"verify": "核对证据", "synthesize": "综合分析", "replan": "安排补查",
+            "compose": "撰写报告", "grounding": "复核引用", "final_review": "复核结论"}.get(
+                purpose, "整理报告" if record.report else "收集资料")
 
 
 def build_report(record: RunRecord) -> ResearchReport | None:
@@ -51,11 +80,7 @@ def build_report(record: RunRecord) -> ResearchReport | None:
     if not facts and not analysis:return None
     limitations = tuple(claim.id for claim in record.claims.values()
                         if claim.verdict != ClaimVerdict.SUPPORTED)
-    unanswered = tuple(dict.fromkeys(
-        _requirement_question(gap.description) for task in record.tasks.values()
-        if task.required and record.task_dispositions.get(task.id) != 'removed'
-        for gap in gaps_for(record, task.id, verified=True)
-    ))
+    unanswered = tuple(q for q, covered in coverage_rows(record).items() if not covered)
     disputed = any(record.claims[key].verdict == ClaimVerdict.DISPUTED for key in limitations)
     plan = record.plans[-1]
     coverage = ReportCoverage.PARTIAL if unanswered or disputed or not (facts or analysis) else ReportCoverage.COMPLETE
@@ -66,7 +91,7 @@ def build_report(record: RunRecord) -> ResearchReport | None:
     )
     return ResearchReport(
         id=uuid5(record.run.id, f"report:{record.cycle}"), run_id=record.run.id, plan_version_id=plan.id,
-        title=record.run.brief.question, created_at=now(), coverage=coverage,
+        title=(record.run.brief.question if len(record.run.brief.question) <= 48 else record.run.user_question[:72]), created_at=now(), coverage=coverage,
         unanswered_required_questions=unanswered,
         sections=(
             ReportSection(kind=ReportSectionKind.SUMMARY, title=titles[0], claim_ids=(facts + analysis)[:4]),
@@ -201,9 +226,9 @@ def render_markdown(record: RunRecord, report: ResearchReport) -> str:
             for attempt_id, note in record.notebooks.items() for finding in note.findings
         }
         for section in report.sections:
-            lines.extend([f"## {section.title}", ""])
             if not section.claim_ids:
-                lines.append("暂无记录。")
+                continue
+            lines.extend([f"## {section.title}", ""])
             compare = section.kind == ReportSectionKind.COMPARISON and bool(section.claim_ids)
             if compare:
                 lines.extend(["| 调研维度 | 已核验发现 | 引用 |", "| --- | --- | --- |"])
@@ -218,7 +243,7 @@ def render_markdown(record: RunRecord, report: ResearchReport) -> str:
                     lines.append(f"- {label}{_text(claim.text)}" + (f" **[{', '.join(references)}]**" if references else ""))
             lines.append("")
     if report.unanswered_required_questions:
-        lines.extend(["## 仍待核实的问题", "", *[f"- {_text(gap)}" for gap in report.unanswered_required_questions], ""])
+        lines.extend(["## 尚未充分回答的内容", "", *[f"- {_text(gap)}" for gap in report.unanswered_required_questions], ""])
     if record.issue:
         lines.extend(["## 执行说明", "", _text(record.issue), ""])
     lines.extend(["## 引用与原文", ""])
@@ -227,15 +252,5 @@ def render_markdown(record: RunRecord, report: ResearchReport) -> str:
         snapshot = record.snapshots[evidence.snapshot_id]
         lines.append(f"- **E{number}** [{_text(snapshot.title)}](<{snapshot.url}>) · 查阅 {snapshot.retrieved_at.date()}")
         lines.append(f"  - 原文：{_text(evidence.quote)}")
-    usage = usage_summary(record)
-    lines.extend(["", "## 运行统计", "",
-                  f"- 已记账检索与正文提取请求：{record.charged_searches}",
-                  f"- {'历史账面' if usage['legacy_accounting'] else '已确认'}模型 Token：{usage['tokens']}",
-                  f"- 未确认用量估算：{usage['unknown_tokens']} Token；请求中预留：{usage['reserved_tokens']} Token",
-                  f"- 模型费用账面估算：{usage['model_usd'] + ' USD' if usage['model_usd'] is not None else '未配置单价'}", ""])
-    if usage['stages']:
-        lines.extend(['| 阶段 | 调用 | 失败/未知 | 输入 Token | 输出 Token | 耗时（秒） |', '| --- | --- | --- | --- | --- | --- |'])
-        for stage, row in usage['stages'].items():
-            lines.append(f"| {_text(stage)} | {row['calls']} | {row['failures']} | {row['input_tokens']} | {row['output_tokens']} | {row['seconds']:.2f} |")
     return "\n".join(lines)
 

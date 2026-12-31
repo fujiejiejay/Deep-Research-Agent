@@ -24,6 +24,8 @@ from .mcp_search import MCPSearch
 
 
 log = logging.getLogger(__name__)
+_length_recovery = ContextVar("length_recovery", default=False)
+_request_timeout = ContextVar("request_timeout", default=None)
 
 
 
@@ -56,7 +58,7 @@ class LiveProvider:
         interval=settings.model_min_interval_seconds
         cooldown=settings.model_rate_limit_cooldown_seconds
         self.rate_cooldown=cooldown if cooldown is not None else (30.0 if glm else 0.0)
-        self.model_gate=ModelGate(settings.model_max_parallel_requests,interval if interval is not None else (1.0 if glm else 0.0))
+        self.model_gate=ModelGate(settings.model_pool()[1],interval if interval is not None else (1.0 if glm else 0.0))
         # 生产环境可沿用代理设置，模拟联调可以直接传入 HTTP transport。
         self.client = httpx.Client(timeout=settings.provider_timeout, follow_redirects=False, transport=transport)
         self.mcp_search = None
@@ -84,7 +86,9 @@ class LiveProvider:
 
     def _post(self, url: str, payload: dict, key: str) -> dict:
         try:
-            response = self.client.post(url, json=payload, headers={"Authorization": f"Bearer {key}"})
+            timeout = _request_timeout.get()
+            options = {"timeout": min(timeout, self.settings.provider_timeout)} if timeout else {}
+            response = self.client.post(url, json=payload, headers={"Authorization": f"Bearer {key}"}, **options)
             response.raise_for_status()
             body = response.json()
         except httpx.HTTPStatusError as error:
@@ -122,6 +126,22 @@ class LiveProvider:
             raise ProviderError("服务响应格式错误")
         return body
 
+    @contextmanager
+    def timeout_scope(self, seconds):
+        token = _request_timeout.set(seconds)
+        try:
+            yield
+        finally:
+            _request_timeout.reset(token)
+
+    @contextmanager
+    def length_recovery(self, expanded):
+        token = _length_recovery.set(expanded)
+        try:
+            yield
+        finally:
+            _length_recovery.reset(token)
+
     def model_slot(self, check=None):
         return self.model_gate.slot(check)
 
@@ -146,7 +166,7 @@ class LiveProvider:
         level = _research_level.get()
         if level is not None:
             from ..services.research_modes import parameters
-            body, _ = parameters(self.settings, level)
+            body, _ = parameters(self.settings, level, purpose, recovery=_length_recovery.get())
             request.update(body)
         elif self.settings.model_thinking != "auto":
             request["thinking"] = {"type": self.settings.model_thinking}
@@ -168,7 +188,7 @@ class LiveProvider:
             raise ProviderError(f"单次模型输出达到请求上限（{max_output:,} Token），或超出模型上下文容量，"
                                 "JSON 可能被截断；这不是调研累计用量上限。"
                                 "可调整 RESEARCH_MODEL_MAX_OUTPUT_TOKENS，额度不能超过供应商支持的最大值。",
-                                usage=usage)
+                                usage=usage, provider_code="output_length")
         if finish_reason == "content_filter":
             raise ProviderError("模型服务拦截了本次输出，请调整调研问题", usage=usage)
         if not isinstance(content, str) or not content.strip():

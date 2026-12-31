@@ -46,12 +46,17 @@ class Execution:
     defer_rate_limits: bool = False
     _mode_lock: object = field(default_factory=Lock, init=False, repr=False)
 
-    def check_model_wait(self, attempt_id=None):
+    def check_model_wait(self, attempt_id=None, purpose=None):
         if self._model_failure is not None:raise self._model_failure
         record=self.read()
         if record.cancel_requested:raise StopResearch('调研已取消')
         if record.run.budget.max_elapsed_seconds is not None and elapsed(record)>=record.run.budget.max_elapsed_seconds:
             raise StopResearch('调研时间预算已用完')
+        if purpose:
+            from .budget_policy import time_left
+            left = time_left(record, purpose)
+            if left is not None and left <= 0:
+                raise StopResearch("已到当前阶段时间上限")
         if attempt_id is not None:
             attempt=record.attempts[attempt_id]
             if attempt.status.value!='running':raise AttemptSuperseded('子任务尝试已结束')
@@ -127,6 +132,9 @@ class Execution:
                 current = record.charged_model_usd
                 if current + (cost or 0) > ceiling:
                     raise StopResearch("调研费用预算已用完")
+            from .budget_policy import closing
+            if (call or attempt_id) and closing(record, call.purpose if call else "collect", tokens, cost or 0):
+                raise StopResearch("已为核验与报告保留预算，停止新增研究")
             # 总预算与单个尝试的额度在同一事务中扣减。
             if attempt_id is not None:
                 self._reserve_attempt(record, attempt_id, tokens, searches)
@@ -274,7 +282,11 @@ class Execution:
         from ..skills import guidance
         instruction += guidance(record.skill_selected, purpose)
         route = getattr(type(self.provider), "for_purpose", None)
-        provider = route(self.provider, purpose) if route else self.provider
+        tier = getattr(type(self.provider), "for_research", None)
+        if tier and record.research_mode:
+            provider = tier(self.provider, purpose, record.mode_selected or record.depth)
+        else:
+            provider = route(self.provider, purpose) if route else self.provider
         from .gateway import invoke
         from .telemetry import span
 
@@ -282,7 +294,7 @@ class Execution:
             slot = getattr(type(target), "model_slot", None)
             waiting = time.monotonic()
             with span("llm." + purpose, run_id=str(self.run_id), attempt_id=str(attempt_id or "")):
-                with slot(target, lambda: self.check_model_wait(attempt_id)) if slot else nullcontext():
+                with slot(target, lambda: self.check_model_wait(attempt_id, purpose)) if slot else nullcontext():
                     return self._ask(purpose, instruction, data, response_type, attempt_id, waiting, target, level)
 
         try:
@@ -303,6 +315,7 @@ class Execution:
         schema = response_type.model_json_schema()
         data = {**data, '_current_time_utc': now().isoformat()}
         correction = ''
+        expanded = False
         provider_failures=schema_failures=rate_failures=0
         logical_id=uuid4();retry_kind='initial';waiting=waiting or time.monotonic()
         # One provider retry and one schema correction have independent, bounded allowances.
@@ -317,7 +330,8 @@ class Execution:
             self.check_model_wait(attempt_id)
             current_instruction = instruction + correction
             prompt = json.dumps([current_instruction, data, schema], ensure_ascii=False).encode()
-            max_output = self.settings.model_max_output_tokens
+            from .budget_policy import output_cap, time_left
+            max_output = output_cap(current, purpose, self.settings.model_max_output_tokens, data, expanded)
             if purpose == "mode_select":
                 max_output = min(max_output, 1024)
             if purpose == "compress":
@@ -348,7 +362,7 @@ class Execution:
             if research_level:
                 from .research_modes import parameters
                 config = getattr(provider, "settings", None)
-                body, control = parameters(config or self.settings, research_level)
+                body, control = parameters(config or self.settings, research_level, purpose, recovery=expanded)
                 call.research_mode = research_level
                 call.thinking_control = control
                 call.reasoning_effort = body.get("reasoning_effort")
@@ -356,7 +370,14 @@ class Execution:
             sent=time.monotonic()
             try:
                 scope = getattr(type(provider), "thinking_scope", None)
-                with scope(provider, research_level) if scope else nullcontext():
+                timeout = getattr(type(provider), "timeout_scope", None)
+                left = time_left(self.read(), purpose)
+                if left is not None and left <= 0:
+                    raise StopResearch("已到当前阶段的时间上限")
+                deadline = timeout(provider, left) if timeout and left is not None else nullcontext()
+                recovery = getattr(type(provider), "length_recovery", None)
+                recover = recovery(provider, expanded) if recovery else nullcontext()
+                with deadline, recover, scope(provider, research_level) if scope else nullcontext():
                     reply = provider.ask(purpose, current_instruction, data, schema, max_output)
             except StopResearch as error:
                 # Provider gates check cancellation before sending; release an unsent reservation.
@@ -372,7 +393,17 @@ class Execution:
                 if error.status_code==429 and (self.defer_rate_limits or rate_failures>=2 or (error.retry_after or 0)>30):
                     self.pause_model(error)
                     raise
-                if not error.retryable or provider_failures>=2:
+                if (error.provider_code == "output_length" and not expanded and index < 2 and
+                        (output_cap(current, purpose, self.settings.model_max_output_tokens, data, True) > max_output
+                         or (research_level and call.reasoning_effort and call.thinking_control == "native"))):
+                    expanded = True
+                    correction = "上次输出截断。保留必需字段，直接输出紧凑完整的JSON，避免重复和长篇解释。"
+                    if purpose == "extract":
+                        correction += "最多提取3条不同来源的关键事实，每条引文尽量少于100字。"
+                    retry_kind = "provider"
+                    waiting = time.monotonic()
+                    continue
+                if not error.retryable or provider_failures>=2 or index == 2:
                     raise
                 retry_kind='provider';waiting=time.monotonic()
                 if error.status_code!=429 or prepare is None:
@@ -389,7 +420,7 @@ class Execution:
                 detail='模型输出与约定的数据结构不一致：'+json.dumps(issues,ensure_ascii=False)
                 self.settle(attempt_id, reserved, reply.usage, call_id=call.id,
                             status='invalid', error=detail,http_seconds=http_seconds,validation_seconds=time.monotonic()-validating)
-                if schema_failures>=2:
+                if schema_failures>=2 or index == 2:
                     raise ProviderError("模型输出与约定的数据结构不一致") from error
                 correction = '\n上一次输出未通过结构校验，请纠正这些字段并重新返回完整 JSON：' + json.dumps(issues, ensure_ascii=False)
                 retry_kind='schema';waiting=time.monotonic()

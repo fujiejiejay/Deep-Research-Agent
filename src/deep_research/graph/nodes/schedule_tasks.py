@@ -14,6 +14,9 @@ def schedule_tasks(state: GraphState, runtime: Runtime[Execution]) -> dict:
         return {"action": "report", "ready_task_ids": []}
     if not run_has_budget(record):
         return {'action':'report','ready_task_ids':[]}
+    from ...services.budget_policy import closing
+    if closing(record):
+        return {"action": "verify", "ready_task_ids": []}
     # 正在补查的依赖重新进入待执行队列。
     ready = list(map(str, ready_tasks(record)[:record.run.budget.max_parallel_tasks]))
     return {"action": "research" if ready else "verify", "ready_task_ids": ready}

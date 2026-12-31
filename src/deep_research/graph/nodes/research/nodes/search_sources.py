@@ -22,7 +22,7 @@ def search_sources(state: ResearchState, runtime: Runtime[Execution]) -> dict:
         return {}
     # 重复查询直接交由后面的停止判断处理。
     strategy = current.follow_up_strategies.get(UUID(state['task_id']), 'new_sources')
-    if strategy == 'read_more':
+    if strategy == 'read_more' and state['round'] == 1:
         ids = list(dict.fromkeys(sid for aid, note in current.notebooks.items()
                    if current.attempts[aid].task_id == UUID(state['task_id']) for sid in note.snapshot_ids))
         ids = ids[-4:]

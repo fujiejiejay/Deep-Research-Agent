@@ -168,7 +168,19 @@ def main(argv: list[str] | None = None):
         provider.close()
         if not settings.mcp_server_url:
             log.warning("未配置 MCP 搜索服务：普通聊天可用，联网调研暂不可用")
-        log.info("Worker 配置检查通过")
+        if settings.queue_backend == "redis":
+            from .persistence.redis_queue import RedisQueue
+            import redis
+            try:
+                queue = RedisQueue(settings)
+                try:
+                    queue.ping()
+                    log.info("Redis 队列连接正常")
+                finally:
+                    queue.client.close()
+            except (redis.RedisError, ValueError):
+                log.warning("Redis 不可用，将通过 PostgreSQL 领取任务")
+        log.info("Worker 配置检查通过，模型账户最大并发 %s", settings.model_max_parallel_requests)
         return
     stopping = threading.Event()
     for action in (signal.SIGTERM, signal.SIGINT):

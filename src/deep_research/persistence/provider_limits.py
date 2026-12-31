@@ -10,6 +10,7 @@ from ..adapters.providers import ProviderError
 class ProviderLimits:
     def __init__(self, database, settings, interval: float):
         self.database=database;self.parallel=settings.model_max_parallel_requests;self.interval=interval
+        self.pool, self.pool_limit = settings.model_pool()
         self.ttl=max(90,settings.provider_timeout+60)
         # Never persist a credential or URL; workers using the same endpoint/account share this key.
         self.key=sha256((settings.model_base_url.rstrip('/')+'\0'+settings.model_api_key.get_secret_value()).encode()).hexdigest()
@@ -29,12 +30,17 @@ class ProviderLimits:
             tx.run('DELETE FROM research_provider_slots WHERE resource_key=? AND expires_at<=?',(self.key,epoch))
             count=tx.run('SELECT COUNT(*) AS n FROM research_provider_slots WHERE resource_key=?',(self.key,)).fetchone()['n']
             if count>=self.parallel:return False
+            if self.pool_limit < self.parallel:
+                used = tx.run("SELECT COUNT(*) AS n FROM research_provider_slots WHERE resource_key=? AND id LIKE ?",
+                              (self.key, self.pool + ":%")).fetchone()["n"]
+                if used >= self.pool_limit:
+                    return False
             tx.run('INSERT INTO research_provider_slots(id,resource_key,expires_at) VALUES(?,?,?)',(token,self.key,epoch+self.ttl))
             return True
 
     @contextmanager
     def slot(self, check):
-        token=str(uuid4())
+        token=self.pool + ":" + str(uuid4())
         while True:
             check()
             if self.acquire(token):break

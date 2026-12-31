@@ -43,6 +43,9 @@ def replan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
     if (record.cancel_requested or record.replan_count >= budget.max_replans or not record.plans
             or (budget.max_elapsed_seconds is not None and elapsed(record) >= budget.max_elapsed_seconds)):
         return {'action': 'report'}
+    from ...services.budget_policy import closing
+    if closing(record):
+        return {"action": "report"}
     old = record.plans[-1]
     if record.last_assessed_plan_version != old.version:
         signature = verified_signature(record)
@@ -92,7 +95,8 @@ def replan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
                 'supplement 新增1至2个针对缺口的子任务；stop 无有效新路径时停止。children.covers引用gaps的零基索引，'
                 '所有缺口必须由至少一个子任务覆盖。保留原问题范围和取证要求，不能编造已解决状态。'
                 'strategy：new_sources 查新来源；read_more 深读已有正文；resolve_conflict 核对冲突；stop 停止。'
-                '已有未读正文时优先read_more，缺乏新策略时停止，禁止仅改标点重复搜索。reason说明证据依据。'
+                '只补查影响用户核心问题的缺口。已有正文确实包含缺失信息时才read_more，否则定向检索新来源。'
+                '优先retry，只有范围无法一次覆盖才拆分。没有新路径时停止，禁止重复搜索。reason简述依据。'
                 '参考当前任务边界和同伴职责，不重新建立相同任务。children必须写清负责范围、排除范围与交付物；'
                 '不要为同一批资料的方法、实验和局限各创建一个完整精读任务。按本次问题选择具体划分依据。'
             ), {'question': task.question, 'scope': task.scope.model_dump(mode='json'),

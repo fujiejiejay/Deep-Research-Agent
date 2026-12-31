@@ -47,6 +47,16 @@ class TieredProvider:
     def for_purpose(self, purpose: str) -> LiveProvider:
         return self.tiers.get(PURPOSE_TIERS.get(purpose, "medium"), self.primary)
 
+    def for_research(self, purpose, depth):
+        if depth in {"quick", "standard", "deep"}:
+            if purpose == "query" or (depth != "deep" and purpose in {"plan", "replan"}):
+                return self.tiers.get("low", self.primary)
+            if depth == "quick" and purpose in {"verify", "synthesize", "compose", "grounding"}:
+                return self.tiers.get("low", self.primary)
+            if depth == "deep" and purpose in {"plan", "replan"}:
+                return self.tiers.get("high", self.primary)
+        return self.for_purpose(purpose)
+
     def ask(self, purpose, instruction, data, schema, max_output):
         return self.for_purpose(purpose).ask(purpose, instruction, data, schema, max_output)
 

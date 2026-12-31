@@ -45,5 +45,5 @@ def guidance(key: Skill | None, purpose: str) -> str:
     if not key or key == "general" or purpose not in STAGES:
         return ""
     step = _load(key)[STAGES[purpose]]
-    return (f"\n研究方法（{label(key)}），在用户要求、检索范围、预算、证据规则和输出格式内适用。"
+    return (f"\n研究方法（{label(key)}），仅采用与本题相关的建议，不扩大必答范围。遵守用户要求、检索范围、预算、证据规则和输出格式。"
             f"{step}")

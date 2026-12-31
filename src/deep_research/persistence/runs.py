@@ -90,11 +90,25 @@ class RunRepository:
     def __init__(self, database: Database):
         self.database = database
         self.queue = None
+        self._queue_retry_at = 0.0
         if database.settings.queue_backend == "redis":
             try:
                 self.queue = RedisQueue(database.settings)
+                self.queue.ping()
+            except redis.RedisError:
+                self._queue_failed()
             except Exception:
                 log.exception("Redis queue unavailable; falling back to PostgreSQL claim")
+
+    def _queue_failed(self):
+        # PostgreSQL remains authoritative during the cooldown. A subsequent
+        # normal queue operation probes recovery without blocking every write.
+        if time.monotonic() >= self._queue_retry_at:
+            log.warning("Redis 暂不可用，使用 PostgreSQL 队列，60 秒后重试")
+        self._queue_retry_at = time.monotonic() + 60
+
+    def _queue_ready(self):
+        return self.queue is not None and time.monotonic() >= self._queue_retry_at
 
     @staticmethod
     def replay(tx, owner_id, run_id, request):
@@ -236,15 +250,15 @@ class RunRepository:
 
     def claim(self, owner_id: UUID, lane: str = 'all') -> tuple[RunRecord, str] | None:
         if lane not in {'all','interactive','research'}:raise ValueError('Unknown queue lane')
-        if self.queue is not None:
+        if self._queue_ready():
             try:
                 claimed = self._claim_redis(owner_id, lane)
                 if claimed is not None:
                     return claimed
             except redis.RedisError:
-                log.exception("Redis claim failed; falling back to PostgreSQL")
+                self._queue_failed()
         claimed = self._claim_postgres(owner_id, lane)
-        if claimed is not None and self.queue is not None:
+        if claimed is not None and self._queue_ready():
             self._queue_remove(owner_id, claimed[0].run.id)
         return claimed
 
@@ -320,7 +334,7 @@ class RunRepository:
         return record
 
     def _sync_queue(self, record: RunRecord, lease: str | None = None) -> None:
-        if self.queue is None:
+        if not self._queue_ready():
             return
         owner, run_id = record.run.owner_id, record.run.id
         try:
@@ -333,15 +347,15 @@ class RunRepository:
             else:
                 self.queue.remove(str(owner), str(run_id))
         except redis.RedisError:
-            log.exception("Redis queue sync failed; PostgreSQL remains authoritative")
+            self._queue_failed()
 
     def _queue_remove(self, owner_id: UUID, run_id: UUID) -> None:
-        if self.queue is None:
+        if not self._queue_ready():
             return
         try:
             self.queue.remove(str(owner_id), str(run_id))
         except redis.RedisError:
-            log.exception("Redis queue remove failed")
+            self._queue_failed()
 
     def renew(self, run_id: UUID, lease: str) -> bool:
         with self.database.transaction(write=True) as tx:
@@ -352,12 +366,12 @@ class RunRepository:
             if finished.rowcount != 1:
                 return False
             row = tx.run("SELECT owner_id, queue_lane FROM research_runs WHERE id=?", (str(run_id),)).fetchone()
-        if row is not None and self.queue is not None:
+        if row is not None and self._queue_ready():
             try:
                 if not self.queue.renew(str(row["owner_id"]), str(run_id), row["queue_lane"], lease):
                     log.warning("Redis lease token was not found; PostgreSQL lease remains authoritative")
             except redis.RedisError:
-                log.exception("Redis lease renewal failed; PostgreSQL lease remains valid")
+                self._queue_failed()
         return True
 
     def release(self, run_id: UUID, lease: str) -> None:
@@ -366,7 +380,7 @@ class RunRepository:
                          (str(run_id), lease)).fetchone()
             tx.run("UPDATE research_runs SET lease=NULL, lease_until=NULL WHERE id=? AND lease=?",
                    (str(run_id), lease))
-        if row is not None and self.queue is not None:
+        if row is not None and self._queue_ready():
             requeue = None
             if row["status"] == "queued":
                 try:
@@ -379,7 +393,7 @@ class RunRepository:
             try:
                 self.queue.release(str(row["owner_id"]), str(run_id), row["queue_lane"], lease, requeue)
             except redis.RedisError:
-                log.exception("Redis lease release failed; PostgreSQL fallback will reclaim")
+                self._queue_failed()
 
     def events(self, run_id: UUID, after: int) -> list[dict]:
         with self.database.transaction() as tx:

@@ -127,7 +127,7 @@ def handle_follow_up(ctx: Execution) -> bool:
         'requires_sources=true且提供的evidence不足以回答时必须action=research，不可用answer_kind=explanation绕过取证。'
         '例如“解释线程和协程”可直接解释；“调研线程和协程并给出官方引用”在没有已有证据时应开展研究。'
         '若已有证据足以回答，返回action=answer，按当前语言要求和偏好完整回答，未指定时用中文，citation_ids只引用提供的证据ID。'
-        '需要新增资料、最新信息、补充证据或改变研究方向时返回action=research，research_question写出结合上下文的独立研究问题。'
+        '需要新增资料、最新信息、补充证据或改变研究方向时返回action=research，research_question只根据上下文消解指代，保留原始范围，不得新增时间、地区、维度或研究目标。'
         '不要把用户限制在旧报告中，不要因为现有资料不足就直接拒绝；应安排新的研究。'
         '普通解释、整理和比较可复用已有证据；不得编造数据、结论、引用或来源。'
         'research_requested只是兼容旧界面的联网意愿提示，仍须由你判断真实意图，不能直接绕过意图判断。'
@@ -205,7 +205,11 @@ def handle_follow_up(ctx: Execution) -> bool:
         ctx.change(finish, 'finished', commit_effect=commit_context, message='已生成回答')
         return True
     context['user_constraints'] = constraints
-    context['current_research_question'] = decision.research_question or current.run.user_question
+    # Only a follow-up may need pronouns resolved. A routing paraphrase must
+    # never silently enlarge the scope of a standalone research request.
+    context["current_research_question"] = (
+        decision.research_question if previous and decision.research_question else current.run.user_question
+    )
     # The brief needs scope and decisions, not another copy of all reports.
     context["recent_turns"] = [dict(t) for t in context["recent_turns"][-2:]]
     for item in context['recent_turns']:

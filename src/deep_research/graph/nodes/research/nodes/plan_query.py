@@ -36,18 +36,32 @@ def plan_query(state: ResearchState, runtime: Runtime[Execution]) -> dict:
     if saved: return decision_state(saved)
     missing = gaps_for(record, task_id, verified=False)
     planned = record.follow_up_queries.get(task_id)
-    sources = source_options(record, task)
+    first_search = (record.research_mode and step == 1 and task.required and not note.queries
+                    and not task.depends_on and record.follow_up_strategies.get(task_id) != "read_more"
+                    and (planned or task.initial_queries)
+                    and record.charged_searches < record.run.budget.max_search_calls)
+    sources = [] if first_search else source_options(record, task)
     unread = [UUID(row['id']) for row in sources if row['unread']]
-    peers = peer_findings(record, task, limit=6)
+    peers = [] if first_search else peer_findings(record, task, limit=6)
     unused = [q for q in task.initial_queries if normalized_query(q) not in {normalized_query(value) for value in note.queries}]
+    searched = {normalized_query(q) for q in note.queries}
+    gap_query = next((q for g in missing if (q := g.description.split("；必答事项：")[-1][:400].strip())
+                      and normalized_query(q) not in searched), None)
     if record.cancel_requested or not missing:
         choice = QueryChoice(next_action='finish', reason='已取消或候选取证要求已满足，提交交付验收')
     elif record.follow_up_strategies.get(task_id) == 'read_more' and step == 1 and unread:
         choice = QueryChoice(next_action='read', query=planned or task.question, source_ids=unread[:4], reason='执行总控批准的已有正文深读策略')
     elif record.charged_searches >= record.run.budget.max_search_calls and not unread and not peers:
         choice = QueryChoice(next_action='finish', reason='检索额度已用尽且没有可复用的正文或发现')
+    elif (record.research_mode and step == 1 and task.required and (planned or (unused and not task.depends_on))
+          and record.charged_searches < record.run.budget.max_search_calls):
+        choice = QueryChoice(query=(planned or unused[0])[:400], reason='优先检索当前核心问题的直接来源')
+    elif (record.research_mode and step > 1 and note.progress and not note.progress[-1].gain
+          and record.charged_searches < record.run.budget.max_search_calls
+          and gap_query):
+        choice = QueryChoice(query=gap_query, reason='上一轮无新增证据，定向补查缺口')
     elif ((step == 1 and planned) or unused) and not task.depends_on and not sources and not peers:
-        choice = QueryChoice(query=planned if step == 1 and planned else unused[0], reason='先执行已批准的初始检索方向')
+        choice = QueryChoice(query=(planned if step == 1 and planned else unused[0])[:400], reason='先执行已批准的初始检索方向')
     else:
         dependencies = set().union(*(descendants(record, key) for key in task.depends_on))
         upstream = [finding.text for result in record.results.values() if result.task_id in dependencies for finding in result.findings][:8]
@@ -61,7 +75,7 @@ def plan_query(state: ResearchState, runtime: Runtime[Execution]) -> dict:
             'previous_queries':note.queries, 'upstream_findings':upstream, 'seed_query':planned or next(iter(unused),task.question),
             'task_contract':contract(task), 'peer_findings':peers, 'gaps':[gap.description for gap in missing],
             'available_sources':sources, 'remaining_searches':max(0,record.run.budget.max_search_calls-record.charged_searches),
-            'remaining_steps':max(0,task.budget.max_retrieval_rounds-step),
+            'remaining_steps':max(0,task.budget.max_retrieval_rounds-step+1),
             'progress':[row.model_dump(mode='json') for row in note.progress[-2:]],
             'messages_for_you':[m.model_dump(mode='json') for m in record.agent_messages if m.receiver_task_id == task_id and not m.handled][-6:]}, QueryChoice, attempt_id)
     action = choice.next_action
@@ -75,6 +89,15 @@ def plan_query(state: ResearchState, runtime: Runtime[Execution]) -> dict:
     if action == 'search' and record.charged_searches >= record.run.budget.max_search_calls:
         action = 'read' if unread else ('reuse' if peers else 'finish'); selected = unread[:4] or selected
     query = choice.query.strip() or planned or next(iter(unused), task.question)
+    if (record.research_mode and action == 'search' and
+            normalized_query(query) in searched):
+        if unused:
+            query = unused[0]
+        elif unread:
+            action, selected = 'read', unread[:4]
+        else:
+            action = 'finish'
+        choice.reason = '避免重复检索，改用其他方向或已有资料'
     receiver = choice.recipient_task_id if choice.recipient_task_id in record.tasks and choice.recipient_task_id != task_id else None
     decision = AgentDecision(step=step, action=action, query=query[:400], source_ids=tuple(selected[:4]),
                              reason=choice.reason or '按当前缺口与可用资料选择动作', created_at=now(), recipient_task_id=receiver)

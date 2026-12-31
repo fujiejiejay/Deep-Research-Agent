@@ -67,7 +67,10 @@ class ProviderIsolationTests(TestCase):
                 provider.ask("plan","test",{},{"type":"object"},100)
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(ask,["quick","deep"]))
-        self.assertEqual({b["reasoning_effort"] for b in bodies},{"low","max"})
+        # Quick structured planning has no reasoning field. Deep planning
+        # must still retain its own effort even when both calls overlap.
+        self.assertCountEqual([(b["thinking"]["type"], b.get("reasoning_effort")) for b in bodies],
+                              [("disabled", None), ("enabled", "max")])
         provider.ask("plan","test",{},{"type":"object"},100)
         self.assertEqual(bodies[-1]["thinking"],{"type":"disabled"})
         self.assertNotIn("reasoning_effort",bodies[-1])

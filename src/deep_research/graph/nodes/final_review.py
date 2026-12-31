@@ -13,6 +13,7 @@ from ...domain.report import ReportCoverage
 from ...domain.task import EvidenceRequirement, ResearchTask
 from ...persistence.runs import now, replace
 from ...services.control import task_budget
+from ...services.budget_policy import closing
 from ...services.evidence import gaps_for
 from ...services.execution import Execution, StopResearch
 from ...services.reports import build_report, render_markdown
@@ -128,7 +129,7 @@ def final_review(state: GraphState, runtime: Runtime[Execution]) -> dict:
         can_supplement = (review.follow_up_question.strip() and not current.deep_supplement_used
                           and current.replan_count < current.run.budget.max_replans
                           and current.charged_searches < current.run.budget.max_search_calls
-                          and run_has_budget(current) and len(current.tasks) < 24)
+                          and not closing(current) and run_has_budget(current) and len(current.tasks) < 24)
         if can_supplement:
             key = uuid5(ctx.run_id, "deep-review-supplement")
             old = current.plans[-1]

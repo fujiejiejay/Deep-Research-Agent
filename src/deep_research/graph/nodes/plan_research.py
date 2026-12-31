@@ -21,6 +21,7 @@ from ..state import GraphState
 class ProposedTask(BaseModel):
     question: NonEmptyText
     query: NonEmptyText
+    dependency_input: str = Field(default="", max_length=160)
     depends_on: list[NonNegativeInt] = Field(default_factory=list)
     covers: list[NonNegativeInt] = Field(default_factory=list)
     min_sources: int = Field(default=1, ge=1, le=3)
@@ -94,22 +95,33 @@ def plan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
         return {}
     brief = record.run.brief
     preferences = ctx.memory.get_preferences(ctx.owner_id)
+    limit = TASK_LIMITS[record.depth][0]
+    if record.research_mode:
+        limit = min(limit, max(1, len(brief.required_questions)))
     draft = ctx.ask("plan", (
         "按 task_limit 和 depth 拆分可独立取证的子问题；快速调研优先关键结论，深入调研增加交叉核对和冲突检查。每个任务含一个初始查询。"
-        "depends_on 是先于当前任务的零基序号。covers 是这个任务负责的必答问题的零基序号。"
+        "question 是简明任务标题，8至20字，不列子清单。query 是可直接检索的短语。"
+        "covers 引用零基必答问题编号，每项默认归属一个任务。先安排核心任务，背景不单列。"
+        "默认并行且depends_on为空。仅当必须使用上游产出的数据才能开展研究时才依赖前序编号，"
+        "并在dependency_input写明不可缺少的输入。分类、概念、背景和政策不能阻塞其他独立研究。"
         "历史材料仅用于生成搜索线索。若有对话上下文，只研究本次追问新增的内容，不要重做此前的完整调研。"
         "根据问题选择一条主要分工依据并写入allocation_basis：可按技术路线、作用环节、对象或独立子问题，不能机械固定分类。"
-        "每个任务写清responsibility负责范围、exclusions排除范围、deliverable交付物。不同分类维度不应混成互斥类别。"
+        "allocation_basis一句话概括。responsibility、exclusions、deliverable只在需要消除交叉歧义时填写，避免复述。"
         "允许资料跨类别，任务必须有不同的研究目标；同源资料的复用应围绕不同目标，不重复完整分析。"
         "类别未知时保留探索任务，后续按证据调整。简单问题只需一个任务，task_limit是上限，不是必须凑满的数量。"
-        "min_sources按depth控制：quick 1–2，standard 2–3，deep 3；每个任务covers最多3个必答问题，quick优先合并关键问题。"
+        "min_sources是每个问题所需的独立来源数，默认quick为1，standard为2，deep为3。按用户更严格的明确要求调整。单一论文分析可以使用原论文。"
         "检索预算有限时降低min_sources，不要把每个必答问题都设成3个独立来源。"
     ), {"brief": brief.model_dump(mode="json"), "memory_leads": record.recall,
-        'depth': record.depth, 'task_limit': TASK_LIMITS[record.depth][0],
+        'depth': record.depth, 'task_limit': limit,
         'max_search_calls': record.run.budget.max_search_calls,
         'required_question_indices': [{'index': i, 'question': question} for i, question in enumerate(brief.required_questions)],
         "preferred_focus": preferences.focus_areas if preferences else ()}, scoped_plan(len(brief.required_questions)))
-    proposals = list(draft.tasks[:TASK_LIMITS[record.depth][0]])
+    proposals = list(draft.tasks[:limit])
+    if record.research_mode:
+        for item in proposals:
+            if not item.dependency_input.strip():
+                item.depends_on = []
+            item.covers = list(dict.fromkeys(item.covers))
     covered = {index for item in proposals for index in item.covers}
     known = set(range(len(brief.required_questions)))
     if covered - known:
@@ -117,11 +129,22 @@ def plan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
     # 为模型遗漏的必答事项补上对应任务。
     for index in sorted(known - covered):
         question = brief.required_questions[index]
-        if len(proposals) < TASK_LIMITS[record.depth][0]:
+        if len(proposals) < limit:
             proposals.append(ProposedTask(question=question, query=f"{brief.question} {question}", covers=[index]))
         else:
             # Preserve every requirement without breaking the selected depth's task bound.
-            min(proposals, key=lambda item: len(item.covers)).covers.append(index)
+            target = min(proposals, key=lambda item: len(item.covers))
+            if not target.covers:
+                target.question = question
+                target.query = question[:400]
+                target.responsibility = target.deliverable = ""
+                target.exclusions = []
+                target.depends_on = []
+            else:
+                target.query = (target.query[:190] + " " + question[:200]).strip()
+                target.responsibility = "、".join(brief.required_questions[k] for k in [*target.covers, index])[:600]
+                target.exclusions = []
+            target.covers.append(index)
 
     proposals, seeds, merged = normalize_proposals(proposals)
     # Quick is a preliminary scan: one verified source may support a claim.
@@ -132,7 +155,7 @@ def plan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
     for index, proposal in enumerate(proposals):
         task_id = task_ids[index]
         prompts = [brief.required_questions[key] for key in dict.fromkeys(proposal.covers)] or [proposal.question]
-        responsibility = proposal.responsibility or proposal.question
+        responsibility = (proposal.responsibility or proposal.question)[:1000]
         prompts = [question if normalized_query(question) == normalized_query(responsibility)
                    else f'{responsibility}；必答事项：{question}' for question in prompts]
         tasks[task_id] = ResearchTask(
@@ -143,7 +166,7 @@ def plan_research(state: GraphState, runtime: Runtime[Execution]) -> dict:
                                for n, question in enumerate(prompts, 1)),
             completion_condition="取得满足取证要求的可引用原文",
             required=bool(proposal.covers) or not known,
-            responsibility=proposal.responsibility or proposal.question, exclusions=tuple(proposal.exclusions),
+            responsibility=responsibility, exclusions=tuple(proposal.exclusions),
             deliverable=proposal.deliverable or '针对负责范围给出结论、原文证据、适用条件和仍待核实的问题',
         )
     plan = PlanVersion(id=uuid5(ctx.run_id, "plan:1"), run_id=ctx.run_id, version=1, task_ids=task_ids,

@@ -100,7 +100,7 @@ def call_level(level, purpose):
     return level if purpose in KEY_PURPOSES else "quick"
 
 
-def parameters(settings, level):
+def parameters(settings, level, purpose=None, *, recovery=False):
     if level is None:
         return {}, "legacy"
     from urllib.parse import urlsplit
@@ -114,6 +114,11 @@ def parameters(settings, level):
             api = "toggle"
         else:
             api = "none"
+    structured = purpose in {"brief", "query", "extract"} or (
+        level != "deep" and purpose in {"plan", "replan", "verify"})
+    if api in {"deepseek", "toggle"} and (structured or recovery):
+        # These endpoints count hidden reasoning against the JSON output cap.
+        return {"thinking": {"type": "disabled"}}, "toggle"
     if api == "deepseek":
         return {"thinking": {"type": "enabled"}, "reasoning_effort": {
             "quick": "low", "standard": "high", "deep": "max"}[level]}, "native"

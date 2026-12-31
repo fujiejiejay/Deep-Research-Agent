@@ -123,6 +123,24 @@ class Settings(BaseSettings):
     mcp_extract_batch_size: int = Field(default=1,ge=1,le=8)
     provider_timeout: float = Field(default=35, gt=0, le=120)
     model_max_parallel_requests: int = Field(default=1, ge=1, le=12)
+    flash_max_parallel_requests: int = Field(default=3, ge=1, le=12)
+    pro_max_parallel_requests: int = Field(default=2, ge=1, le=12)
+
+    @model_validator(mode="after")
+    def tiered_parallelism(self):
+        # Keep serial admission for single-model deployments and explicit limits.
+        if (self.model_low and self.model_high and self.model_low != self.model_high
+                and "model_max_parallel_requests" not in self.model_fields_set):
+            self.model_max_parallel_requests = 4
+        return self
+
+    def model_pool(self):
+        if self.model_low and self.model_high and self.model_low != self.model_high:
+            if self.model == self.model_low:
+                return "low", min(self.model_max_parallel_requests, self.flash_max_parallel_requests)
+            return "pro", min(self.model_max_parallel_requests, self.pro_max_parallel_requests)
+        return "single", self.model_max_parallel_requests
+
     model_min_interval_seconds: float | None = Field(default=None, ge=0, le=120)
     model_rate_limit_cooldown_seconds: float | None = Field(default=None, ge=0, le=300)
     task_retry_limit: int = Field(default=1, ge=0, le=2)

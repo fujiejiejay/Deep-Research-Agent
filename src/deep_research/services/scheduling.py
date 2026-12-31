@@ -27,7 +27,18 @@ def ready_tasks(record: RunRecord, excluded: set[UUID] | None = None) -> list[UU
             lengths[key] = 1 + max((depth(child, visiting | {key}) for child in downstream[key]), default=0)
         return lengths[key]
 
-    return sorted(ready, key=lambda key: (-depth(key, set()), -len(downstream[key])))
+    critical = {key for key in record.pending_tasks if getattr(record.tasks[key], "required", True)}
+    def include_inputs(key):
+        for dep in record.tasks[key].depends_on:
+            if dep not in critical:
+                critical.add(dep)
+                include_inputs(dep)
+    for key in list(critical):
+        include_inputs(key)
+    if (getattr(record, "research_mode", None) and record.run.budget.max_elapsed_seconds
+            and elapsed(record) >= (record.run.budget.max_elapsed_seconds + record.resume_elapsed) * .5):
+        ready = [key for key in ready if key in critical]
+    return sorted(ready, key=lambda key: (key not in critical, -depth(key, set()), -len(downstream[key])))
 
 
 def run_has_budget(record: RunRecord) -> bool:

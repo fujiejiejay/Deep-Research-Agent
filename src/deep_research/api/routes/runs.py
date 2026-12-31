@@ -75,7 +75,12 @@ def list_runs(app: App, owner_id: Owner):
 @router.get("/{run_id}")
 def get_run(run_id: UUID, app: App, owner_id: Owner):
     record = app.runs.get(run_id, owner_id)
+    from ...services.reports import coverage_rows, research_stage
+    coverage = coverage_rows(record)
     return {
+        "stage": research_stage(record),
+        "question_coverage": {"covered": sum(coverage.values()), "total": len(coverage),
+                              "items": [{"question": q, "covered": ok} for q, ok in coverage.items()]},
         "run": record.run,
         "mode": record.mode,
         "context_usage": record.context_usage,
@@ -198,6 +203,10 @@ def resume(run_id: UUID, app: App, owner_id: Owner, body: ResumeRun = ResumeRun(
                 or (budget.max_model_cost_usd is not None and budget.max_model_cost_usd < record.charged_model_usd)):
             raise InvalidTransition("续跑需要剩余预算，请增加检索或模型额度后重试")
         moment = now()
+        record.resume_elapsed = elapsed(record)
+        record.resume_tokens = record.charged_tokens
+        record.resume_cost = record.charged_model_usd
+        record.resume_calls = len(record.model_calls)
         record.run = replace(record.run, budget=budget)
         if body.budget is not None and record.research_mode is not None:
             record.mode_budget_overrides = budget.model_dump(mode="json")

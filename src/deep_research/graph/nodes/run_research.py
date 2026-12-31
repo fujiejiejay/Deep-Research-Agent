@@ -12,12 +12,17 @@ from ...services.evidence import gaps_for
 from ...services.execution import Execution,StopResearch,AttemptSuperseded
 from ...services.agent_progress import initialize_progress
 from ...services.agent_protocol import make_handoff,accept_handoff,post_message
-from ...services.scheduling import ready_tasks,run_has_budget
+from ...services.scheduling import ready_tasks, run_has_budget as within_limits
+from ...services.budget_policy import closing
 from ...services.control import attempt_elapsed, execution_done
 from .verify_evidence import _review_task
 from ..state import GraphState
 
 log=logging.getLogger(__name__)
+
+
+def run_has_budget(record):
+    return within_limits(record) and not closing(record)
 
 
 def _begin(ctx:Execution,task_id:UUID)->TaskAttempt|None:
@@ -110,6 +115,13 @@ def _research_task(ctx:Execution,task_id:UUID)->UUID|None:
         if final_status==AttemptStatus.SUCCEEDED:
             record.no_progress_counts[task_id]=0 if any(p.gain for p in note.progress) else record.no_progress_counts.get(task_id,0)+1
     ctx.change(finish,'task_handoff',message='子任务已交回结构化结果，等待交付验收',task_id=str(task_id),attempt=attempt.number)
+    # Review on the agent thread so independent verifications can overlap.
+    # The coordinator still owns acceptance, retries and dependent admission.
+    current = ctx.read()
+    if (current.research_mode and not current.cancel_requested
+            and current.task_dispositions.get(task_id) != "stopped"
+            and current.attempts[attempt.id].status == AttemptStatus.SUCCEEDED):
+        _review_task(ctx, task_id)
     return attempt.id
 
 
@@ -178,7 +190,8 @@ def run_research(state:GraphState,runtime:Runtime[Execution])->dict:
         if attempt_id is None or attempt_id in handled:return
         handled.add(attempt_id)
         current=ctx.read();attempt=current.attempts[attempt_id]
-        if not current.cancel_requested and current.task_dispositions.get(attempt.task_id)!='stopped':
+        if (not current.cancel_requested and current.task_dispositions.get(attempt.task_id) != 'stopped'
+                and (not current.research_mode or attempt.status != AttemptStatus.SUCCEEDED)):
             _review_task(ctx,attempt.task_id)
         ctx.change(lambda r:accept_handoff(r,attempt_id),'handoff_review',message='总控已处理子任务交付',task_id=str(attempt.task_id))
         _retry(ctx,attempt_id)

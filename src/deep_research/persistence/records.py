@@ -116,6 +116,11 @@ class RunRecord(BaseModel):
     cycle: int = 1
     started_epoch: float | None = None
     elapsed_seconds: float = 0
+    # Checkpoints for calculating soft reserves after an explicit resume.
+    resume_elapsed: float = 0
+    resume_tokens: int = 0
+    resume_cost: Decimal = Decimal("0")
+    resume_calls: int = 0
     depth: Literal['quick', 'standard', 'deep', 'custom'] = 'custom'
     require_plan_review: bool = False
     approved_plan_version: int = 0

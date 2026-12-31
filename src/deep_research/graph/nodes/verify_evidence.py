@@ -31,7 +31,7 @@ class Review(BaseModel):
     claims: Annotated[list[ReviewedFinding], Field(max_length=18)]
 
 
-def _review_batch(ctx: Execution, task_id: UUID, findings) -> bool:
+def _review_batch(ctx: Execution, task_id: UUID, findings, *, split=True) -> bool:
     batch_key=str(task_id)+':'+','.join(sorted(_signature(f) for f in findings))
     if batch_key in ctx._failed_verifications:return False
     record = ctx.read()
@@ -51,7 +51,7 @@ def _review_batch(ctx: Execution, task_id: UUID, findings) -> bool:
                                       "authority": source_authority(str(source.url))}
     try:
         decision = ctx.ask("verify", (
-            "逐条核对发现与原文是否匹配，结合地区、版本和发布日期。查阅日期只表示何时取得正文。"
+            "每条发现只返回一条判断，text精炼，note仅写简短核验依据。逐条核对发现与原文是否匹配，结合地区、版本和发布日期。查阅日期只表示何时取得正文。"
             "同一问题的来源冲突时给 disputed 并给出支持与反驳编号，依据不足给 insufficient。"
             "来源未提供发布日期时，若标题或正文明确指向研究时间范围（如‘2026年’‘2024—2026年’），可视为在范围内并在note说明；不要仅因缺发布日期就一律判 insufficient。"
             "authority 为 official/media/web；关键或争议性结论优先采信 official，其次 media，web（自媒体/聚合站）来源需更审慎并在note说明。"
@@ -64,6 +64,16 @@ def _review_batch(ctx: Execution, task_id: UUID, findings) -> bool:
             "evidence": list(evidence_rows.values())}, Review)
     except (ProviderError, StopResearch) as error:
         ctx._failed_verifications.add(batch_key)
+        if (split and isinstance(error, ProviderError) and error.provider_code == "output_length"
+                and len(findings) > 1 and record.research_mode):
+            mid = len(findings) // 2
+            ctx.notice("verify_split", "核验内容过长，分成两批核对", task_id=str(task_id))
+            first = _review_batch(ctx, task_id, findings[:mid], split=False)
+            second = _review_batch(ctx, task_id, findings[mid:], split=False)
+            return first and second
+        if isinstance(error, ProviderError) and error.provider_code == "output_length":
+            ctx.notice("verify_incomplete", "部分证据尚未完成核验，将按实际覆盖情况交付", task_id=str(task_id))
+            return False
         def note_failure(current, message=str(error)):
             current.issue = message
         ctx.change(note_failure, "verify", message="部分结论待核验", task_id=str(task_id))
@@ -156,8 +166,12 @@ def _review_task(ctx: Execution, task_id: UUID) -> None:
         ctx.change(share, 'verify_reused', message='已复用相同发现及原文的核验记录', count=len(reused))
         record = ctx.read()
     pending = [f for f in findings.values() if record.reviewed_findings.get(f.id) != _signature(f)]
-    for offset in range(0, len(pending), 12):
-        if ctx.read().cancel_requested or not _review_batch(ctx, task_id, pending[offset:offset + 12]):
+    batch_size = 5 if record.research_mode else 12
+    for offset in range(0, len(pending), batch_size):
+        if ctx.read().cancel_requested or ctx._model_failure is not None:
+            break
+        succeeded = _review_batch(ctx, task_id, pending[offset:offset + batch_size])
+        if not succeeded and not record.research_mode:
             break
 
 

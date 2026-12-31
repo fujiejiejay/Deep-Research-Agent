@@ -441,6 +441,19 @@ dialog select { border:1px solid var(--line); border-radius:9px; padding:10px; b
   .chat-dock textarea { max-height:58px; }
 }
 
+#research-mode-status { display:flex; gap:2px 16px; flex-wrap:wrap; }
+#research-stage { margin:6px 0 14px; font-size:13px; }
+#execution-details { border-top:1px solid var(--line); padding-top:10px; }
+.progress .task-info { margin:0; }
+.task-info > summary { display:flex; gap:6px; align-items:baseline; list-style:none; }
+.task-info > summary::before { content:"›"; color:#697b91; font-size:16px; }
+.task-info[open] > summary::before { transform:rotate(90deg); }
+.task-info .task-head { flex:1; min-width:0; flex-wrap:nowrap; }
+.task-info .task-label { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.progress .task-list li.task-branch { padding-bottom:13px; }
+.progress .plan-editor { padding:9px 0; margin:0; }
+.plan-editor summary,.report-gaps summary { cursor:pointer; }
+.report-gaps { padding:14px 0; color:var(--muted); }
 </style>
 </head>
 <body>
@@ -490,14 +503,14 @@ dialog select { border:1px solid var(--line); border-radius:9px; padding:10px; b
         <header class="run-head">
           <h1 id="run-title" tabindex="-1"></h1>
           <div class="run-sub">
-            <div><span class="tag" id="status"></span> <span id="usage"></span></div>
+            <div><span class="tag" id="status"></span></div>
             <div class="run-actions" id="actions"></div>
           </div>
         </header>
         <section id="conversation-thread" class="conversation-thread" aria-label="此前的对话"></section>
         <div class="turn-question" id="turn-question" hidden></div>
         <article id="assistant-answer" class="panel conversation-answer" hidden></article>
-        <details class="usage-details panel" id="usage-details"><summary>本轮调用统计</summary><p id="context-usage" hidden></p><p id="usage-accounting"></p><p id="scheduler-accounting"></p><div class="usage-scroll"><table class="usage-table"><thead><tr><th>阶段</th><th>调用</th><th>失败</th><th>输入 Token</th><th>输出 Token</th><th>接口耗时</th><th>额度等待</th><th>接口重试 / 结构纠错</th></tr></thead><tbody id="usage-stages"></tbody></table></div></details>
+        <details class="usage-details panel" id="usage-details"><summary>调用统计</summary><p id="usage"></p><p id="context-usage" hidden></p><p id="usage-accounting"></p><p id="scheduler-accounting"></p><div class="usage-scroll"><table class="usage-table"><thead><tr><th>阶段</th><th>调用</th><th>失败</th><th>输入 Token</th><th>输出 Token</th><th>接口耗时</th><th>额度等待</th><th>接口重试 / 结构纠错</th></tr></thead><tbody id="usage-stages"></tbody></table></div></details>
         <section id="research-unavailable" class="panel" hidden aria-labelledby="research-unavailable-title">
           <h2 id="research-unavailable-title">本次尚未生成有效调研结果</h2>
           <p id="research-unavailable-reason"></p><p id="research-unavailable-counts" class="source-meta"></p>
@@ -507,7 +520,7 @@ dialog select { border:1px solid var(--line); border-radius:9px; padding:10px; b
         <div class="run-grid">
           <section class="panel progress" aria-labelledby="progress-title">
             <div class="section-head"><h2 id="progress-title">研究进度</h2><span class="shortcut" id="progress-count"></span></div>
-            <progress id="completion" class="completion" aria-label="验收通过的研究任务" value="0" max="1" hidden></progress>
+            <progress id="completion" class="completion" aria-label="核心问题覆盖进度" value="0" max="1" hidden></progress>
             <form class="clarify" id="clarify" hidden>
               <label id="clarification-question" for="answer"></label>
               <div class="field-row">
@@ -515,21 +528,26 @@ dialog select { border:1px solid var(--line); border-radius:9px; padding:10px; b
                 <button class="primary">提交</button>
               </div>
             </form>
-            <details id="allocation-summary" class="task-meta" hidden><summary>任务分工依据</summary><p id="allocation-basis"></p><ul id="allocation-notes"></ul></details>
+
+            <p class="task-meta" id="research-stage" aria-live="polite"></p>
             <section id="plan-review" class="plan-review" hidden aria-labelledby="plan-review-title">
               <h3 id="plan-review-title">审阅研究计划</h3><p id="plan-review-summary"></p>
-              <form id="plan-review-form"><label class="plan-note">分工依据<input id="allocation-edit-basis" maxlength="1000" required></label><div id="plan-edit-tasks"></div><label class="plan-note">修改说明<input id="plan-edit-note" maxlength="1000" placeholder="可选，记录调整原因"></label><p id="plan-edit-error" role="alert"></p><div class="plan-actions"><button id="plan-save" type="submit" class="secondary">保存修改</button><button id="plan-approve" type="button" class="primary">批准并开始</button></div></form>
+              <form id="plan-review-form"><div id="plan-edit-tasks"></div><details id="plan-more"><summary>分工依据与修改说明</summary><label class="plan-note">分工依据<input id="allocation-edit-basis" maxlength="1000" required></label><label class="plan-note">修改说明<input id="plan-edit-note" maxlength="1000" placeholder="可选，记录调整原因"></label></details><p id="plan-edit-error" role="alert"></p><div class="plan-actions"><button id="plan-save" type="submit" class="secondary">保存修改</button><button id="plan-approve" type="button" class="primary">开始研究</button></div></form>
             </section>
             <p id="research-mode-status" class="task-meta" aria-live="polite"></p>
             <p id="deep-review-status" class="task-meta" hidden></p>
+            <details open id="timeline"><summary>研究方向</summary><ul class="task-list" id="tasks" aria-label="研究任务树"></ul></details>
+            <details id="execution-details"><summary>研究详情</summary>
+            <details id="allocation-summary" class="task-meta" hidden><summary>任务分工依据</summary><p id="allocation-basis"></p><ul id="allocation-notes"></ul></details>
             <details class="task-meta" id="resources"><summary>预算与调度</summary>
+              <ul id="coverage-list"></ul>
               <p id="budget-progress" class="budget-progress"></p>
               <p id="scheduler-status" class="task-meta" hidden></p>
             </details>
-            <details open id="timeline"><summary>任务时间线</summary><ul class="task-list" id="tasks" aria-label="研究任务树"></ul></details>
+
             <details id="dependencies" class="task-meta" hidden><summary>任务依赖与研究进展</summary><ol id="dependency-list"></ol></details>
             <details id="agent-collaboration" class="task-meta" hidden><summary>协作与交接</summary><ol id="agent-messages" class="agent-message-list"></ol></details>
-            <details class="log"><summary>执行记录</summary><ol id="events" class="event-list"></ol></details>
+            <details class="log"><summary>执行记录</summary><ol id="events" class="event-list"></ol></details></details>
 
           </section>
           <article class="panel report" id="report" hidden aria-labelledby="report-title">
@@ -595,7 +613,7 @@ dialog select { border:1px solid var(--line); border-radius:9px; padding:10px; b
     <details><summary>执行设置</summary><div class="resume-fields"><label>并行任务数<input id="research-parallel" type="number" min="1" max="12" required></label><label>重规划次数<input id="research-replans" type="number" min="0" max="8" required></label></div></details>
     <button id="research-budget-reset" type="button" class="secondary">恢复模式默认预算</button>
     </details>
-    <label class="review-choice"><input id="research-review" type="checkbox" checked>执行前审阅计划；补查计划有变化时再次确认</label>
+    <label class="review-choice"><input id="research-review" type="checkbox">执行前审阅计划；补查计划有变化时再次确认</label>
     <p class="budget-help">设置用于下一条消息；已有任务的额度可在续跑时调整。等待审阅不计入执行时间。达到额度后停止提交新请求，已发出的请求可能稍后返回。每轮消息使用独立预算，普通聊天仍会先判断意图。</p>
     <p id="research-options-error" role="alert"></p><div class="dialog-actions"><button id="research-options-cancel" type="button" class="secondary">取消</button><button class="primary" type="submit">保存设置</button></div>
   </form>
@@ -897,6 +915,8 @@ function resetRun(view) {
   resizeInput();
   document.querySelector(".page").scrollTop = 0;
   $("timeline").open = true;
+  $("execution-details").open = false;
+  $("research-stage").textContent = "";
   $("usage-details").open = false;
   $("resources").open = false;
   $("home").hidden = true;
@@ -1021,7 +1041,7 @@ function renderInfo(view, data) {
   if (data.error) notice(data.error);
   document.querySelector(".progress").hidden = Boolean(data.assistant_answer);
   const busy = activeStatuses.has(view.status) || ["awaiting_clarification", "awaiting_plan"].includes(view.status);
-  $("timeline").hidden = !data.tasks?.length;
+  $("timeline").hidden = view.status === "awaiting_plan" || !data.tasks?.length;
   $("send").disabled = busy || !connected;
   $("send").title = busy ? "正在回复，完成后可以发送下一条消息" : "发送消息";
   if (!data.report) {
@@ -1070,7 +1090,7 @@ function renderReport(view, payload) {
   const state = {verified:'正文已复核', unavailable:'复核不可用，显示已核验事实', rejected:'正文复核未通过，显示已核验事实', facts_only:'仅展示已核验事实'};
   $("report-title").textContent = payload.report.title || "调研报告";
   $("report-note").textContent = [coverage, modeLabel, window.researchControls?.skillLabel(payload), state[payload.report.verification], quality &&
-    quality.claims + " 条结论 · " + quality.sources + " 个来源 · " + quality.disputed + " 条争议 · " + quality.unanswered + " 个待核实问题"
+    quality.claims + " 条结论 · " + quality.sources + " 个来源 · " + quality.disputed + " 条争议"
   ].filter(Boolean).join("　");
   $("report-note").hidden = !$("report-note").textContent;
   $("version-preview").textContent = "";
@@ -1181,7 +1201,9 @@ function renderReportBody(payload, target) {
   if (payload.report.unanswered_required_questions?.length) {
     const pending = node("ul");
     pending.append(...payload.report.unanswered_required_questions.map((question) => node("li", question)));
-    sections.push(node("h3", "仍待核实的问题"), pending);
+    const gaps = node("details", undefined, "report-gaps");
+    gaps.append(node("summary", "尚未充分回答的内容（" + pending.children.length + "）"), pending);
+    sections.push(gaps);
   }
   target.replaceChildren(...sections);
 }
